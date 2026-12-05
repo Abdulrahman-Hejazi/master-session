@@ -1,6 +1,6 @@
 {
   "name": "master-session",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "One master Claude Code session plans and routes, sub-sessions do the work: a guard that keeps the master off the code, a pane showing each session's work and progress, /status and /sub-sessions, and the master's skill",
   "author": { "name": "Abdulrahman Hejazi" },
   "license": "MIT",
