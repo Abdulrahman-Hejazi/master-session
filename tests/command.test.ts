@@ -1,0 +1,76 @@
+import { expect, test } from 'claude-code/testing'
+
+import type { WorkView } from '../types'
+
+import { summaryText } from '../hooks/summary'
+
+const GROUP = 'local_00000000-0000-4000-8000-000000000001'
+
+const view = (over: Partial<WorkView>): WorkView => ({
+  id: 'abc',
+  kind: 'session',
+  role: 'sub',
+  title: 'billing-api',
+  cwd: 'D:/code/shop',
+  status: 'working',
+  isActive: true,
+  done: 5,
+  total: 7,
+  percent: 5 / 7,
+  current: 'Add invoice export',
+  folders: ['scripts', 'level_shots'],
+  files: [
+    { path: 'scripts/refunds.ts', action: 'write', at: 2 },
+    { path: 'scripts/crystal.gd', action: 'edit', at: 1 },
+    { path: 'old.gd', action: 'read', at: 0 },
+  ],
+  ...over,
+})
+
+test('the text summary lists each sub-session with progress, step, folders and latest files', async () => {
+  const text = summaryText('master', [view({}), view({ id: 'b', title: 'The Tester', isActive: false, status: 'quiet 1h', done: 4, total: 6, percent: 4 / 6, current: '', folders: [], files: [] })], [])
+
+  expect(text).toBe(
+    [
+      'Sub-sessions (2, 1 working)',
+      '• billing-api · working · 5/7 steps (71%)',
+      '   ▸ Add invoice export',
+      '   Folders: scripts, level_shots',
+      '   write scripts/refunds.ts',
+      '   edit scripts/crystal.gd',
+      '• The Tester · quiet 1h · 4/6 steps (67%)',
+    ].join('\n'),
+  )
+})
+
+test('in a sub-session the summary puts the master first', async () => {
+  const text = summaryText(
+    'sub',
+    [view({ id: 'm', role: 'master', title: 'platform master', percent: null, current: '', folders: [], files: [] })],
+    [],
+  )
+
+  expect(text.split('\n').slice(0, 2)).toEqual(['Master', '★ platform master · working · no task list'])
+  expect(text).toContain('Other sub-sessions (0)\n   None in this group.')
+})
+
+test('/sub-sessions answers the group as text, for the person alone, where no pane is placed', async ($, on) => {
+  on('state.get', (_, e, next) => {
+    if (e.key === 'sessions') {
+      return { value: { value: { shape: 'sessions-2', value: [view({})] }, version: 1 } }
+    }
+    if (e.key === 'me') {
+      return { value: { value: { shape: 'me-1', value: { role: 'master', groups: [GROUP] } }, version: 1 } }
+    }
+    return next(e)
+  })
+  // The mobile app places no panes.
+  on('ui.open', () => ({ value: { isPlaced: false, reason: 'no surface places panes' } }))
+
+  const ran = await $.command.run({ command: 'sub-sessions', args: '' } as Parameters<
+    typeof $.command.run
+  >[0])
+
+  expect(ran.text?.split('\n')[0]).toBe('Sub-sessions (1, 1 working)')
+  expect(ran.text).toContain('• billing-api · working · 5/7 steps (71%)')
+})

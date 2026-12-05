@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "master-session",
+  "owner": { "name": "Abdulrahman Hejazi" },
+  "metadata": {
+    "description": "A master Claude Code session that plans and routes work to per-service sub-sessions, with a guard and a live group pane"
+  },
+  "plugins": [
+    {
+      "name": "master-session",
+      "source": "./",
+      "description": "Guard that keeps the master session off the code, a pane showing each sub-session's work and progress, /status and /sub-sessions (also on mobile), and the master's skill",
+      "category": "productivity"
+    }
+  ]
+}

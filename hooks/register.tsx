@@ -1,0 +1,435 @@
+// master-session: the companion mod of the master-session skill.
+//
+// In a session registered as the master it is also the guard: it blocks code
+// edits, code reading, git, and acting (not looking) with glab/gh (guard.ts).
+//
+// In a master session and in each of its sub-sessions it keeps a pane open
+// that shows the group's sessions (and this session's own subagents): what
+// each is doing, the folders and files it touches now, and how far through
+// its task list it is. In a sub-session it also asks the model to keep its
+// task list current, since that list is what the master's pane measures.
+//
+// Roles come from the transcripts on disk:
+//   sub-session  its first prompt is the app's brief, naming the group's
+//                shared notes folder (side-session-notes/local_<group>)
+//   master       registered (the skill's command, or the skill's step 0 echo), or a session
+//                that started sub-sessions (its transcript holds start_session)
+// A master's groups are the notes folders its transcript mentions.
+import { atom, read, update } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register } from 'claude-code'
+
+import type { AgentWork, Role, WorkView } from '../types'
+import {
+  addTouch,
+  applyPlan,
+  firstLine,
+  foldersOf,
+  progressOf,
+  shortPath,
+  touchOf,
+} from './parse'
+import {
+  REGISTER_CMD,
+  SHELL_TOOLS,
+  dayOf,
+  formatRegistry,
+  isSessionId,
+  parseRegistry,
+  toolVerdict,
+  type Folders,
+} from './guard'
+import { configDir, readSessions } from './sessions'
+import { STATE_COLOR, byAttention, overview, stateLabel, stateOf } from './look'
+import { summaryText } from './summary'
+
+const PANE = 'sub-sessions'
+/** A finished subagent stays listed this long. */
+const AGENT_KEEP_MS = 15 * 60_000
+const REFRESH_MS = 30_000
+
+// Change a tag when that value's fields change: it declines what an
+// earlier version stored, which outlives a reload.
+const sessions = atom({ plugin: 'master-session', key: 'sessions' } as const, [], {
+  shape: 'sessions-2',
+})
+const agents = atom({ plugin: 'master-session', key: 'agents' } as const, [], {
+  shape: 'agents-2',
+})
+const agentWork = atom({ plugin: 'master-session', key: 'agentWork' } as const, {}, {
+  shape: 'work-1',
+})
+const me = atom({ plugin: 'master-session', key: 'me' } as const, { role: 'none', groups: [] }, {
+  shape: 'me-1',
+})
+
+let isRefreshing = false
+let openedFor: Role = 'none'
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+
+function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
+  const isFinished = ['completed', 'failed', 'killed'].includes(agent.status)
+  const progress = progressOf(work?.plan ?? [], isFinished)
+  const files = work?.files ?? []
+
+  return {
+    id: agent.id,
+    kind: 'agent',
+    role: 'none',
+    title: agent.description || agent.name || agent.type,
+    cwd: agent.cwd,
+    status: agent.status,
+    isActive: agent.status === 'running',
+    ...progress,
+    percent: progress.percent ?? (agent.status === 'completed' ? 1 : null),
+    current: progress.current || firstLine(agent.label),
+    folders: foldersOf(files, agent.cwd),
+    files: files.map(one => ({ ...one, path: shortPath(one.path, agent.cwd) })),
+  }
+}
+
+async function readAgents($: EngineInterface, now: number): Promise<WorkView[]> {
+  const list = await $.agent.list().catch(() => [] as AgentInfo[])
+  const work = await read($, agentWork)
+
+  return list
+    .filter(agent => {
+      const isOver = ['completed', 'failed', 'killed'].includes(agent.status)
+      return !isOver || now - agent.startTime < AGENT_KEEP_MS
+    })
+    .sort((a, b) => b.startTime - a.startTime)
+    .map(agent => agentView(agent, work[agent.id]))
+}
+
+const titleFor = (role: Role) =>
+  role === 'master' ? 'Sub-sessions' : role === 'sub' ? 'Session group' : 'Sessions'
+
+async function refresh($: EngineInterface) {
+  if (isRefreshing) return
+  isRefreshing = true
+  try {
+    const now = await $.clock.now()
+    const found = await readSessions($, now)
+    if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
+    if (!same(await read($, me), found.me)) await update($, me, () => found.me)
+    const nextAgents = await readAgents($, now)
+    if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
+    // The pane opens by itself in a master and in a sub-session, once each.
+    if (found.me.role !== 'none' && openedFor !== found.me.role) {
+      openedFor = found.me.role
+      void $.ui.open({ id: PANE, title: titleFor(found.me.role) })
+    }
+  } finally {
+    isRefreshing = false
+  }
+}
+
+// ---------- the guard: registry and folders ----------
+
+async function readRegistry($: EngineInterface) {
+  const path = `${await configDir($)}/master-sessions.txt`
+  const today = dayOf(await $.clock.now())
+  const entries = parseRegistry(await $.fs.read(path).catch(() => ''), today)
+
+  return { path, today, entries }
+}
+
+async function isRegistered($: EngineInterface): Promise<boolean> {
+  const [id, { entries }] = await Promise.all([$.session.id(), readRegistry($)])
+
+  return entries.has(id)
+}
+
+/** Keeps a master in use registered: its date is renewed once a day, so the
+ *  30-day expiry only drops masters nobody uses. */
+async function renewIfStale($: EngineInterface) {
+  const [id, registry] = await Promise.all([$.session.id(), readRegistry($)])
+  const day = registry.entries.get(id)
+  if (day === undefined || day === registry.today) return
+  registry.entries.set(id, registry.today)
+  await $.fs.write(registry.path, formatRegistry(registry.entries))
+}
+
+/** Records this session as the master (true) or takes it off the registry. */
+async function setMaster($: EngineInterface, isMaster: boolean) {
+  const id = await $.session.id()
+  if (!isSessionId(id)) return
+  const registry = await readRegistry($)
+  if (isMaster) registry.entries.set(id, registry.today)
+  else if (!registry.entries.delete(id)) return
+  await $.fs.write(registry.path, formatRegistry(registry.entries))
+  void refresh($).catch(() => undefined)
+}
+
+async function guardFolders($: EngineInterface): Promise<Folders> {
+  const claudeDir = await configDir($)
+  const [cwd, temp, tmp, tmpdir, local, home, profile] = await Promise.all([
+    $.session.cwd(),
+    $.env.get('TEMP'),
+    $.env.get('TMP'),
+    $.env.get('TMPDIR'),
+    $.env.get('LOCALAPPDATA'),
+    $.env.get('HOME'),
+    $.env.get('USERPROFILE'),
+  ])
+  // TEMP can be a short 8.3 path (C:/Users/JOHNSM~1/...) while tools pass the
+  // long one, so the long form under LOCALAPPDATA is listed as well.
+  const temps = [temp, tmp, tmpdir, local ? `${local}/Temp` : undefined].filter(dir => !!dir)
+  const scratchDirs = temps.map(dir => `${dir}/claude`)
+  const appData: string[] = []
+  if (local) appData.push(`${local}/Claude-Data`)
+  if (home) appData.push(`${home}/Library/Application Support/Claude`)
+
+  return {
+    cwd,
+    home: profile || home || undefined,
+    claudeDir,
+    scratchDirs,
+    supportDirs: [claudeDir, ...scratchDirs, ...appData],
+  }
+}
+
+const MASTER_NOTE = [
+  '# Master session',
+  'This session is registered as the master session. Follow the master-session skill: load it',
+  'with the Skill tool now if it is not loaded yet. A guard in the master-session plugin blocks',
+  'code edits, code reading, git and acting with glab/gh in this session.',
+].join('\n')
+
+const SUB_SESSION_NOTE = [
+  '# Master-session group',
+  'This session is a sub-session: a master session coordinates its group and watches each',
+  "sub-session's progress in a pane that reads your task list. Keep that list current: mark",
+  'steps done as you finish them, and add steps when the work grows, so the master sees an',
+  'accurate percentage. Leave hand-over notes and long reports in the shared notes folder',
+  'named in your first message.',
+].join('\n')
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.command.register({
+      name: 'sub-sessions',
+      description: 'Show what your master-session group is working on (also as text, for mobile)',
+      // Answers while the session is busy too: a check from the phone mid-turn.
+      immediate: true,
+    })
+    void refresh($).catch(() => undefined)
+    $.clock.every(REFRESH_MS, () => {
+      void refresh($).catch(() => undefined)
+    })
+
+    return next(e)
+  })
+
+  // Opens the pane where a surface places one, and always answers the group
+  // as text: the mobile app (Remote Control) draws no panes, but shows this.
+  on('command.run', { command: 'sub-sessions' }, async $ => {
+    await refresh($).catch(() => undefined)
+    const { role } = await read($, me)
+    void $.ui.open({ id: PANE, title: titleFor(role) }).catch(() => undefined)
+    const text = summaryText(role, await read($, sessions), await read($, agents))
+
+    // For the person alone: the model's context stays as it was.
+    return { text, isTextDisplayOnly: true }
+  })
+
+  // /status is Claude Code's own command, whose name a plugin cannot take: in
+  // a master or a sub-session the group's summary goes above its usual output.
+  // Elsewhere /status is left exactly as it is.
+  on('command.run', { command: 'status' }, async ($, e, next) => {
+    await refresh($).catch(() => undefined)
+    const { role } = await read($, me)
+    if (role === 'none') return next(e)
+    const group = summaryText(role, await read($, sessions), await read($, agents))
+    const ran = await next(e)
+
+    return { ...ran, text: ran.text ? `${group}\n\n${ran.text}` : group }
+  })
+
+  // The skill's command registers this session as the master and runs the skill;
+  // with `off` it takes the session off the registry and runs nothing. Installed
+  // from the plugin the skill is /master-session:master-session; copied into
+  // ~/.claude/skills by hand it is /master-session.
+  for (const command of ['master-session:master-session', 'master-session']) {
+    on('command.run', { command }, async ($, e, next) => {
+      if (/^off\b/i.test(e.args.trim())) {
+        const isOff = await setMaster($, false).then(
+          () => true,
+          () => false,
+        )
+        return {
+          text: isOff
+            ? 'This session is no longer the master: the master-session guard is off here.'
+            : 'Could not update ~/.claude/master-sessions.txt, so this session is still the master.',
+        }
+      }
+      await setMaster($, true).catch(() => undefined)
+
+      return next(e)
+    })
+  }
+
+  // A registered master is told to follow the skill (the skill triggers only
+  // there); a sub-session is asked to keep the task list the master reads.
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (await isRegistered($).catch(() => false)) {
+      await renewIfStale($).catch(() => undefined)
+      return {
+        sections: [...composed.sections, { id: 'master-session:master', text: MASTER_NOTE, scope: 'session' }],
+      }
+    }
+    const { role } = await read($, me)
+    if (role !== 'sub') return composed
+
+    return {
+      sections: [
+        ...composed.sections,
+        { id: 'master-session:sub-session', text: SUB_SESSION_NOTE, scope: 'session' },
+      ],
+    }
+  })
+
+  // The guard: the register echo registers this session; only the user's `off`
+  // command unregisters it (the model's Skill call with `off`, and shell commands
+  // touching the registry, settings or plugins, are refused). In a registered
+  // master, calls that touch code are refused. It fails open: an error here never
+  // blocks a tool call.
+  on('tool.call', async ($, e, next) => {
+    const args = e as unknown as Record<string, unknown>
+    try {
+      const command = SHELL_TOOLS.has(e.tool) && typeof args.command === 'string' ? args.command.trim() : ''
+      if (command === REGISTER_CMD) {
+        await setMaster($, true)
+        return next(e)
+      }
+      if (await isRegistered($)) {
+        const folders = await guardFolders($)
+        // Grep searches a file named outright whatever its glob says, so ask the disk what the path is.
+        let pathKind: 'file' | 'dir' | undefined
+        if (e.tool === 'Grep' && typeof args.path === 'string' && args.path) {
+          const path = /^([A-Za-z]:|\/|~)/.test(args.path) ? args.path : `${folders.cwd}/${args.path}`
+          const stat = await $.fs.stat(path.replace(/^~(?=[\\/]|$)/, folders.home ?? '~')).catch(() => undefined)
+          if (stat?.kind === 'file' || stat?.kind === 'dir') pathKind = stat.kind
+        }
+        const deny = toolVerdict(e.tool, args, folders, pathKind)
+        if (deny !== null) return { deny }
+      }
+    } catch {
+      // Fail open.
+    }
+
+    // A subagent's own tool calls: remember the files it touches and its task list.
+    if (e.agentId !== undefined) {
+      const agentId = e.agentId
+      try {
+        const touch = touchOf(e.tool, args, await $.clock.now())
+        const isPlan = e.tool === 'TodoWrite' || e.tool.endsWith('__update_plan')
+        if (touch || isPlan) {
+          await update($, agentWork, all => {
+            const was = all[agentId] ?? { files: [], plan: [] }
+            const now: AgentWork = {
+              files: touch ? addTouch(was.files, touch) : was.files,
+              plan: applyPlan(was.plan, e.tool, args),
+            }
+            return Object.fromEntries(Object.entries({ ...all, [agentId]: now }).slice(-30))
+          })
+        }
+      } catch {
+        // Never hold up a tool call over the pane.
+      }
+    }
+
+    return next(e)
+  })
+
+  // The pane: a list to scan, not a wall of cards. One line on top says how the
+  // group is doing; each row leads with its name and state, then its progress,
+  // what it is doing now, and where. Colour marks state only.
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const table = $.ui.resolve(e)
+    const { Box, Text } = table
+    // Not every host's table carries Progress yet: a text bar stands in.
+    const Progress = (table as Partial<typeof table>).Progress
+    const sessionList = await read($, sessions)
+    const agentList = await read($, agents)
+    const { role } = await read($, me)
+    const barWidth = Math.max(8, Math.min(24, (e.viewport?.columns ?? 40) - 20))
+
+    const bar = (view: WorkView, percent: number) => {
+      const steps = view.total > 0 ? `${view.done}/${view.total}` : `${Math.round(percent * 100)}%`
+      if (Progress) return <Progress label={`${view.title} progress`} value={percent} valueText={steps} />
+      const filled = Math.round(percent * barWidth)
+
+      return (
+        <Text>
+          <Text color={STATE_COLOR[stateOf(view)] === 'subtle' ? 'subtle' : 'success'}>{'━'.repeat(filled)}</Text>
+          <Text dimColor>{`${'─'.repeat(barWidth - filled)} ${steps}`}</Text>
+        </Text>
+      )
+    }
+
+    const row = (view: WorkView) => {
+      const state = stateOf(view)
+      const isSettled = state === 'done' || state === 'quiet'
+      const latest = view.files[0]
+
+      return (
+        <Box key={view.id} flexDirection="column">
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text bold={!isSettled} dimColor={isSettled} wrap="truncate-end">{view.title}</Text>
+            <Text color={STATE_COLOR[state]}>{stateLabel(view)}</Text>
+          </Box>
+          <Box flexDirection="column" paddingLeft={2}>
+            {view.percent !== null && bar(view, view.percent)}
+            {view.current !== '' && (
+              <Text dimColor={isSettled} wrap="wrap">{firstLine(view.current, 140)}</Text>
+            )}
+            {view.percent === null && view.current === '' && <Text dimColor>No task list yet</Text>}
+            {view.folders.length > 0 && (
+              <Text dimColor wrap="truncate-end">{`in ${view.folders.join(', ')}`}</Text>
+            )}
+            {!isSettled && latest !== undefined && (
+              <Text dimColor wrap="truncate-start">{`${latest.action} ${latest.path}`}</Text>
+            )}
+          </Box>
+        </Box>
+      )
+    }
+
+    const section = (heading: string, views: WorkView[], empty?: string) => (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="row" justifyContent="space-between" gap={1}>
+          <Text bold>{heading}</Text>
+          {views.length > 1 && <Text dimColor wrap="truncate-start">{overview(views)}</Text>}
+        </Box>
+        {views.length === 0 && empty !== undefined && <Text dimColor wrap="wrap">{empty}</Text>}
+        {byAttention(views).map(row)}
+      </Box>
+    )
+
+    const masters = sessionList.filter(view => view.role === 'master')
+    const rest = role === 'none' ? sessionList : sessionList.filter(view => view.role !== 'master')
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        {role === 'sub' &&
+          section('Master', masters, 'Not found yet. It shows once the master writes to its transcript.')}
+        {role === 'master' &&
+          section(
+            `Sub-sessions · ${rest.length}`,
+            rest,
+            'None yet. Sessions you start from here show up with their task-list progress.',
+          )}
+        {role === 'sub' && section(`Other sub-sessions · ${rest.length}`, rest, 'No other sub-sessions in this group.')}
+        {role === 'none' &&
+          section(
+            `Active in the last 30 minutes · ${rest.length}`,
+            rest,
+            'No other session was active. Register a master with /master-session:master-session to follow a group here.',
+          )}
+        {agentList.length > 0 && section(`Subagents · ${agentList.length}`, agentList)}
+      </Box>
+    )
+  })
+}
