@@ -49,8 +49,29 @@ export async function configDir($: EngineInterface): Promise<string> {
   return `${home}/.claude`
 }
 
-/** Claude Code session ids behind each archived desktop-app session (`local_…`), read once. */
-const archivedCli = new Map<string, string[]>()
+/** What a desktop-app session record says about its conversations. */
+export type AppRecord = {
+  /** The conversation (Claude Code session id) it runs now. */
+  current: string | null
+  /** Every conversation it has had, the current one included: one per /clear. */
+  all: string[]
+  isArchived: boolean
+}
+/** Parsed records by path, kept while the file's size and time are unchanged. */
+const records = new Map<string, { size: number; mtime: number; record: AppRecord }>()
+
+/** One desktop-app session per conversation id: its current conversation and all of them. */
+export type AppSessions = {
+  /** Conversation id → the current conversation of the app session it belongs to. */
+  currentOf: Map<string, string>
+  /** Conversation id → every conversation of its app session. */
+  siblingsOf: Map<string, string[]>
+  /** Conversations of archived app sessions. */
+  archived: Set<string>
+}
+/** The last answer of appSessions, for the guard's registry check between refreshes. */
+let lastApp: AppSessions = { currentOf: new Map(), siblingsOf: new Map(), archived: new Set() }
+export const knownSiblings = (id: string): string[] => lastApp.siblingsOf.get(id) ?? [id]
 
 /** Folders holding the desktop app's Code session records: one per signed-in account. */
 async function sessionRecordDirs($: EngineInterface): Promise<string[]> {
@@ -73,24 +94,53 @@ async function sessionRecordDirs($: EngineInterface): Promise<string[]> {
 }
 
 /**
- * The Claude Code session ids of sessions archived in the desktop app. The app
- * lists archived sessions by their `local_…` id in `archived-sessions.idx`;
- * each one's record names the Claude Code session (transcript) behind it.
+ * The desktop app's sessions, read from its records. A `/clear` keeps the app
+ * session (`local_…`) but starts a new conversation with a new id, so one app
+ * session can own many transcripts; the record lists them all. Archived
+ * sessions are flagged in the record and listed in `archived-sessions.idx`.
  */
-export async function archivedSessions($: EngineInterface): Promise<Set<string>> {
-  const archived = new Set<string>()
+export async function appSessions($: EngineInterface): Promise<AppSessions> {
+  const app: AppSessions = { currentOf: new Map(), siblingsOf: new Map(), archived: new Set() }
   for (const dir of await sessionRecordDirs($)) {
-    for (const id of archivedIn(await $.fs.read(`${dir}/archived-sessions.idx`).catch(() => ''))) {
-      let cli = archivedCli.get(id)
-      if (cli === undefined) {
-        cli = cliIdsOf(await $.fs.read(`${dir}/${id}.json`).catch(() => ''))
-        archivedCli.set(id, cli)
+    const archivedIds = new Set(archivedIn(await $.fs.read(`${dir}/archived-sessions.idx`).catch(() => '')))
+    for (const entry of await $.fs.list(dir).catch(() => [])) {
+      if (entry.kind !== 'file' || !/^local_[\w-]+\.json$/.test(entry.name)) continue
+      const path = `${dir}/${entry.name}`
+      let kept = records.get(path)
+      if (kept === undefined || kept.size !== entry.size || kept.mtime !== entry.mtimeMs) {
+        kept = { size: entry.size, mtime: entry.mtimeMs, record: recordOf(await $.fs.read(path).catch(() => '')) }
+        records.set(path, kept)
       }
-      for (const one of cli) archived.add(one)
+      const { record } = kept
+      const current = record.current ?? record.all[record.all.length - 1]
+      if (current === undefined) continue
+      const isArchived = record.isArchived || archivedIds.has(entry.name.slice(0, -'.json'.length))
+      for (const id of record.all) {
+        app.currentOf.set(id, current)
+        app.siblingsOf.set(id, record.all)
+        if (isArchived) app.archived.add(id)
+      }
     }
   }
+  lastApp = app
 
-  return archived
+  return app
+}
+
+/** A desktop-app session record's conversations and archive flag; empty if unreadable. */
+export function recordOf(text: string): AppRecord {
+  const isId = (value: unknown): value is string => typeof value === 'string' && value !== ''
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    const prior = Array.isArray(parsed.priorCliSessionIds) ? parsed.priorCliSessionIds.filter(isId) : []
+    const current = isId(parsed.cliSessionId) ? parsed.cliSessionId : null
+    const last = isId(parsed.lastAssistantCliSessionId) ? parsed.lastAssistantCliSessionId : null
+    const all = [...prior, last, current].filter((id, i, list): id is string => isId(id) && list.indexOf(id) === i)
+
+    return { current, all, isArchived: parsed.isArchived === true }
+  } catch {
+    return { current: null, all: [], isArchived: false }
+  }
 }
 
 /** The `local_…` ids an `archived-sessions.idx` lists; nothing if it can't be read. */
@@ -103,17 +153,6 @@ export function archivedIn(index: string): string[] {
   }
 }
 
-/** The Claude Code session ids a desktop-app session record names. */
-export function cliIdsOf(record: string): string[] {
-  try {
-    const parsed = JSON.parse(record) as Record<string, unknown>
-    return [parsed.cliSessionId, parsed.lastAssistantCliSessionId].filter(
-      (value, i, all): value is string => typeof value === 'string' && all.indexOf(value) === i,
-    )
-  } catch {
-    return []
-  }
-}
 
 function ago(ms: number): string {
   const min = Math.floor(ms / 60_000)
@@ -225,14 +264,44 @@ export async function readSessions($: EngineInterface, now: number) {
   const dir = await configDir($)
   const registry = mastersIn(await $.fs.read(`${dir}/master-sessions.txt`).catch(() => ''))
   const all = await listTranscripts($, `${dir}/projects`, now)
-  const own = all.find(file => file.id === ownId)
-  const others = all.filter(file => file.id !== ownId)
+  const app = await appSessions($).catch(() => lastApp)
+  const byId = new Map(all.map(file => [file.id, file]))
+  // One app session can own several conversations (one per /clear): its
+  // transcripts, newest first, stand for it together.
+  const siblings = (id: string) =>
+    (app.siblingsOf.get(id) ?? [id])
+      .map(one => byId.get(one))
+      .filter((file): file is Transcript => file !== undefined)
+      .sort((a, b) => b.mtime - a.mtime)
+  const isRegistered = (id: string) => (app.siblingsOf.get(id) ?? [id]).some(one => registry.has(one))
+  /** The group the app session's brief names: the brief is in its first conversation. */
+  const groupOf = async (file: Transcript) => {
+    for (const one of [file, ...siblings(file.id)]) {
+      const group = await headGroup($, one)
+      if (group !== null) return group
+    }
+    return null
+  }
+  /** What all the app session's conversations mention, merged. */
+  const scanAll = async (file: Transcript, steps?: number) => {
+    const merged: Scan = { at: 0, groups: new Set(), titles: new Set(), startsSessions: false }
+    for (const one of siblings(file.id).length > 0 ? siblings(file.id) : [file]) {
+      const seen = await scan($, one, steps)
+      for (const group of seen.groups) merged.groups.add(group)
+      for (const title of seen.titles) merged.titles.add(title)
+      merged.startsSessions ||= seen.startsSessions
+    }
+    return merged
+  }
+  const ownSiblings = new Set(app.siblingsOf.get(ownId) ?? [ownId])
+  const own = byId.get(ownId)
+  const others = all.filter(file => !ownSiblings.has(file.id))
 
   // Who am I?
-  const ownGroup = own ? await headGroup($, own) : null
-  // Its own transcript first and fastest: the role decides what the pane shows.
-  const ownScan = own ? await scan($, own, 8) : undefined
-  const isMaster = registry.has(ownId) || ownScan?.startsSessions === true
+  const ownGroup = own ? await groupOf(own) : null
+  // Its own transcripts first and fastest: the role decides what the pane shows.
+  const ownScan = own ? await scanAll(own, 8) : undefined
+  const isMaster = isRegistered(ownId) || ownScan?.startsSessions === true
   const role: Role = isMaster ? 'master' : ownGroup ? 'sub' : 'none'
   const groups = new Set<string>(ownGroup ? [ownGroup] : [])
   if (isMaster) for (const group of ownScan?.groups ?? []) groups.add(group)
@@ -244,7 +313,7 @@ export async function readSessions($: EngineInterface, now: number) {
   const subs: { file: Transcript; group: string; title: string }[] = []
   const notSubs: Transcript[] = []
   for (const file of others) {
-    const group = await headGroup($, file)
+    const group = await groupOf(file)
     if (group === null) notSubs.push(file)
     else subs.push({ file, group, title: (await tailOf($, file)).title ?? '' })
   }
@@ -259,9 +328,9 @@ export async function readSessions($: EngineInterface, now: number) {
     ours.add((await tailOf($, own)).title ?? '')
     ours.delete('')
     for (const file of notSubs.slice(0, MAX_SCANNED)) {
-      const seen = await scan($, file)
+      const seen = await scanAll(file)
       const isOurs = [...groups].some(g => seen.groups.has(g)) || [...seen.titles].some(t => ours.has(t))
-      if ((registry.has(file.id) || seen.startsSessions) && isOurs) {
+      if ((isRegistered(file.id) || seen.startsSessions) && isOurs) {
         members.push({ file, role: 'master' })
       }
     }
@@ -269,20 +338,28 @@ export async function readSessions($: EngineInterface, now: number) {
   if (role === 'none') {
     for (const file of others) {
       if (now - file.mtime > LOOSE_WINDOW_MS) break
-      const group = await headGroup($, file)
-      members.push({ file, role: registry.has(file.id) ? 'master' : group ? 'sub' : 'none' })
+      const group = await groupOf(file)
+      members.push({ file, role: isRegistered(file.id) ? 'master' : group ? 'sub' : 'none' })
     }
   }
 
-  // Archived sessions still link a group together above, but aren't listed.
-  const archived = await archivedSessions($).catch(() => new Set<string>())
-  const shown = members.filter(member => !archived.has(member.file.id))
-  members.length = 0
-  members.push(...shown)
+  // One row per app session, shown by its current conversation (or its newest
+  // one on disk). Archived sessions still link a group above, but aren't listed.
+  const rows = new Map<string, { file: Transcript; role: Role }>()
+  for (const member of members) {
+    if (app.archived.has(member.file.id)) continue
+    const key = app.currentOf.get(member.file.id) ?? member.file.id
+    const shown = byId.get(key) ?? siblings(member.file.id)[0] ?? member.file
+    const kept = rows.get(key)
+    if (kept === undefined || (kept.role !== 'master' && member.role === 'master')) {
+      rows.set(key, { file: shown, role: member.role })
+    }
+  }
+  const listed = [...rows.values()]
   const rank = (r: Role) => (r === 'master' ? 0 : 1)
-  members.sort((a, b) => rank(a.role) - rank(b.role) || b.file.mtime - a.file.mtime)
+  listed.sort((a, b) => rank(a.role) - rank(b.role) || b.file.mtime - a.file.mtime)
   const views: WorkView[] = []
-  for (const member of members.slice(0, MAX_SESSIONS)) {
+  for (const member of listed.slice(0, MAX_SESSIONS)) {
     views.push(await sessionView($, member.file, member.role, now))
   }
 

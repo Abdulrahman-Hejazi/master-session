@@ -18,9 +18,9 @@ const SESSION: WorkView = {
   files: [],
 }
 
-const run = { command: 'status', args: '' } as const
-
-test('in a master, /status shows the group above its usual output', async ($, on) => {
+// The desktop app handles /status itself, so the plugin leaves it alone: the
+// group's summary is /subs.
+test('/status is left as it is, even in a master', async ($, on) => {
   on('state.get', (_, e, next) => {
     if (e.key === 'sessions') return { value: { value: { shape: 'sessions-2', value: [SESSION] }, version: 1 } }
     if (e.key === 'me') {
@@ -31,17 +31,7 @@ test('in a master, /status shows the group above its usual output', async ($, on
   // Stands for Claude Code's own /status.
   on('command.run', () => ({ text: 'Version: 2.1.334' }))
 
-  const ran = await $.command.run(run as Parameters<typeof $.command.run>[0])
-
-  expect(ran.text?.startsWith('Sub-sessions (1, 1 working)\n• billing-api')).toBe(true)
-  expect(ran.text?.endsWith('\n\nVersion: 2.1.334')).toBe(true)
-})
-
-test('outside a group, /status is left as it is', async ($, on) => {
-  on('command.run', () => ({ text: 'Version: 2.1.334' }))
-
-  const ran = await $.command.run(run as Parameters<typeof $.command.run>[0])
+  const ran = await $.command.run({ command: 'status', args: '' } as Parameters<typeof $.command.run>[0])
 
   expect(ran.text).toBe('Version: 2.1.334')
 })
-

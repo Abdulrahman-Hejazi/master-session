@@ -168,8 +168,8 @@ meant, or the ask itself is unclear.
 
 The plugin keeps a pane open in the master and in every sub-session it started: each
 session's state, current step, task-list progress, and the folders and files it is touching.
-The user can check the group from anywhere with `/status` (works from the mobile app, which
-shows no panes) or `/sub-sessions` (the same summary, and it reopens the pane).
+The user can check the group from anywhere with `/subs` (or `/sub-sessions`): the same
+summary as text, which works from the mobile app (it shows no panes), and it reopens the pane.
 
 - A sub-session's progress is only as good as its task list, which is why every brief asks
   for one (section 5).

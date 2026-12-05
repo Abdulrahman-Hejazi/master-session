@@ -4,8 +4,8 @@ Run one **master** Claude Code session that plans and routes work, and one **sub
 service that does it. This repository holds both halves:
 
 - **The plugin**: a guard that keeps the master hands-off the code, a side pane showing what
-  every session in the group is doing, and `/status` and `/sub-sessions` to check the group as
-  text, from the mobile app too.
+  every session in the group is doing, and `/subs` to check the group as text, from the mobile
+  app too.
 - **The skill** (`skills/master-session/SKILL.md`, installed with the plugin): the master's
   rules: plan in `docs/*.md`, route each request to the session that owns the repo, ask when
   unsure.
@@ -109,8 +109,10 @@ It opens by itself in a master and in each sub-session it started, and lists the
 Groups are found from the app's own records in `~/.claude/projects`, read-only: a sub-session's
 first prompt names its group's shared notes folder (or comes from the session that started
 it), and a master is a registered session or one that started sessions, linked by those notes
-folders or by the titles it started sessions with. Sessions you archive in the desktop app,
-and sessions quiet for more than 24 hours, drop off the pane, `/status` and `/sub-sessions`.
+folders or by the titles it started sessions with. Each desktop-app session is one row, however
+often it was cleared: a `/clear` starts a new conversation, and the pane shows the current one
+(a cleared master also stays registered). Sessions you archive in the desktop app,
+and sessions quiet for more than 24 hours, drop off the pane and `/subs`.
 In a session outside any group the pane lists sessions active in the last 30 minutes.
 
 In a sub-session the plugin adds a short note to the system prompt asking the model to keep its
@@ -118,12 +120,10 @@ task list current, because that list is what the percentage measures.
 
 ## Commands
 
-- `/status`: in a master or a sub-session, Claude Code's own `/status` shows the group as text
-  above its usual output, so you can check the group from the mobile app over Remote Control,
-  which shows no panes. Elsewhere `/status` is unchanged. (A plugin can't take a built-in
-  command's name, so it adds to `/status` instead of replacing it.)
-- `/sub-sessions`: the same summary on its own; it also reopens the pane and answers while the
-  session is busy.
+- `/subs` (or its longer name `/sub-sessions`): the group's summary as text, so you can check
+  the group from the mobile app over Remote Control, which shows no panes. It also reopens the
+  pane, and answers while the session is busy. (Claude Code's own `/status` can't carry the
+  summary: the desktop app handles `/status` itself, so a plugin never sees it.)
 - `/master-session:master-session` (or `/master-session` for a hand-copied skill), with `off`
   to undo: register or unregister this session as the master and load its rules.
 

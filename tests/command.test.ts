@@ -54,7 +54,7 @@ test('in a sub-session the summary puts the master first', async () => {
   expect(text).toContain('Other sub-sessions (0)\n   None in this group.')
 })
 
-test('/sub-sessions answers the group as text, for the person alone, where no pane is placed', async ($, on) => {
+for (const command of ['subs', 'sub-sessions']) test(`/${command} answers the group as text, for the person alone, where no pane is placed`, async ($, on) => {
   on('state.get', (_, e, next) => {
     if (e.key === 'sessions') {
       return { value: { value: { shape: 'sessions-2', value: [view({})] }, version: 1 } }
@@ -67,7 +67,7 @@ test('/sub-sessions answers the group as text, for the person alone, where no pa
   // The mobile app places no panes.
   on('ui.open', () => ({ value: { isPlaced: false, reason: 'no surface places panes' } }))
 
-  const ran = await $.command.run({ command: 'sub-sessions', args: '' } as Parameters<
+  const ran = await $.command.run({ command, args: '' } as Parameters<
     typeof $.command.run
   >[0])
 

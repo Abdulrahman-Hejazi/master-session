@@ -9,7 +9,7 @@
     {
       "name": "master-session",
       "source": "./",
-      "description": "Guard that keeps the master session off the code, a pane showing each sub-session's work and progress, /status and /sub-sessions (also on mobile), and the master's skill",
+      "description": "Guard that keeps the master session off the code, a pane showing each sub-session's work and progress, /subs (also on mobile), and the master's skill",
       "category": "productivity"
     }
   ]

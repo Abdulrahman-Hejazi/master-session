@@ -1,4 +1,4 @@
-// The group as plain text: the reply of /sub-sessions, so the group can be
+// The group as plain text: the reply of /subs (and /sub-sessions), so the group can be
 // checked from any surface, the mobile app included, which draws no panes.
 import type { Role, WorkView } from '../types'
 import { compact } from './parse'
@@ -31,7 +31,7 @@ function section(title: string, views: WorkView[], empty: string): string[] {
   return [title, ...(views.length === 0 ? [`   ${empty}`] : views.flatMap(block))]
 }
 
-/** The whole group, as /sub-sessions replies it. */
+/** The whole group, as /subs replies it. */
 export function summaryText(role: Role, sessions: WorkView[], agents: WorkView[]): string {
   const masters = sessions.filter(view => view.role === 'master')
   const rest = role === 'none' ? sessions : sessions.filter(view => view.role !== 'master')

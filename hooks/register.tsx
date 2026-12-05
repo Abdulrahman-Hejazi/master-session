@@ -38,11 +38,13 @@ import {
   toolVerdict,
   type Folders,
 } from './guard'
-import { configDir, readSessions } from './sessions'
+import { configDir, knownSiblings, readSessions } from './sessions'
 import { STATE_COLOR, byAttention, overview, stateLabel, stateOf } from './look'
 import { summaryText } from './summary'
 
 const PANE = 'sub-sessions'
+/** The group summary's commands: the short name first, the original kept as an alias. */
+const SUMMARY_COMMANDS = ['subs', 'sub-sessions'] as const
 /** A finished subagent stays listed this long. */
 const AGENT_KEEP_MS = 15 * 60_000
 const REFRESH_MS = 30_000
@@ -134,29 +136,34 @@ async function readRegistry($: EngineInterface) {
   return { path, today, entries }
 }
 
+/** A /clear gives the same app session a new conversation id: the master stays
+ *  registered through any of its app session's conversations. */
 async function isRegistered($: EngineInterface): Promise<boolean> {
   const [id, { entries }] = await Promise.all([$.session.id(), readRegistry($)])
 
-  return entries.has(id)
+  return entries.has(id) || knownSiblings(id).some(one => entries.has(one))
 }
 
 /** Keeps a master in use registered: its date is renewed once a day, so the
- *  30-day expiry only drops masters nobody uses. */
+ *  30-day expiry only drops masters nobody uses. After a /clear the new
+ *  conversation's id is added in the same way. */
 async function renewIfStale($: EngineInterface) {
   const [id, registry] = await Promise.all([$.session.id(), readRegistry($)])
   const day = registry.entries.get(id)
-  if (day === undefined || day === registry.today) return
+  if (day === registry.today || !isSessionId(id)) return
+  if (day === undefined && !knownSiblings(id).some(one => registry.entries.has(one))) return
   registry.entries.set(id, registry.today)
   await $.fs.write(registry.path, formatRegistry(registry.entries))
 }
 
-/** Records this session as the master (true) or takes it off the registry. */
+/** Records this session as the master (true) or takes it, with all its app
+ *  session's conversations, off the registry. */
 async function setMaster($: EngineInterface, isMaster: boolean) {
   const id = await $.session.id()
   if (!isSessionId(id)) return
   const registry = await readRegistry($)
   if (isMaster) registry.entries.set(id, registry.today)
-  else if (!registry.entries.delete(id)) return
+  else if (![id, ...knownSiblings(id)].map(one => registry.entries.delete(one)).some(Boolean)) return
   await $.fs.write(registry.path, formatRegistry(registry.entries))
   void refresh($).catch(() => undefined)
 }
@@ -207,12 +214,17 @@ const SUB_SESSION_NOTE = [
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: 'sub-sessions',
-      description: 'Show what your master-session group is working on (also as text, for mobile)',
-      // Answers while the session is busy too: a check from the phone mid-turn.
-      immediate: true,
-    })
+    for (const name of SUMMARY_COMMANDS) {
+      await $.command.register({
+        name,
+        description:
+          name === 'subs'
+            ? 'Show what your master-session group is working on (also as text, for mobile)'
+            : 'Same as /subs: what your master-session group is working on',
+        // Answers while the session is busy too: a check from the phone mid-turn.
+        immediate: true,
+      })
+    }
     void refresh($).catch(() => undefined)
     $.clock.every(REFRESH_MS, () => {
       void refresh($).catch(() => undefined)
@@ -221,30 +233,21 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Opens the pane where a surface places one, and always answers the group
-  // as text: the mobile app (Remote Control) draws no panes, but shows this.
-  on('command.run', { command: 'sub-sessions' }, async $ => {
-    await refresh($).catch(() => undefined)
-    const { role } = await read($, me)
-    void $.ui.open({ id: PANE, title: titleFor(role) }).catch(() => undefined)
-    const text = summaryText(role, await read($, sessions), await read($, agents))
+  // /subs (and its longer name /sub-sessions) opens the pane where a surface
+  // places one, and always answers the group as text: the mobile app (Remote
+  // Control) draws no panes, but shows this. (/status can't be used: the
+  // desktop app handles it itself and never passes it to Claude Code.)
+  for (const command of SUMMARY_COMMANDS) {
+    on('command.run', { command }, async $ => {
+      await refresh($).catch(() => undefined)
+      const { role } = await read($, me)
+      void $.ui.open({ id: PANE, title: titleFor(role) }).catch(() => undefined)
+      const text = summaryText(role, await read($, sessions), await read($, agents))
 
-    // For the person alone: the model's context stays as it was.
-    return { text, isTextDisplayOnly: true }
-  })
-
-  // /status is Claude Code's own command, whose name a plugin cannot take: in
-  // a master or a sub-session the group's summary goes above its usual output.
-  // Elsewhere /status is left exactly as it is.
-  on('command.run', { command: 'status' }, async ($, e, next) => {
-    await refresh($).catch(() => undefined)
-    const { role } = await read($, me)
-    if (role === 'none') return next(e)
-    const group = summaryText(role, await read($, sessions), await read($, agents))
-    const ran = await next(e)
-
-    return { ...ran, text: ran.text ? `${group}\n\n${ran.text}` : group }
-  })
+      // For the person alone: the model's context stays as it was.
+      return { text, isTextDisplayOnly: true }
+    })
+  }
 
   // The skill's command registers this session as the master and runs the skill;
   // with `off` it takes the session off the registry and runs nothing. Installed
