@@ -174,5 +174,5 @@ shows no panes) or `/sub-sessions` (the same summary, and it reopens the pane).
 - A sub-session's progress is only as good as its task list, which is why every brief asks
   for one (section 5).
 - The pane is for the user, not evidence that work is done: section 6 still applies.
-- Only sessions this master started appear. Existing sessions you route to don't. Sessions
-  quiet for 24 hours drop off.
+- Only sessions this master started appear. Existing sessions you route to don't.
+  Archived sessions, and sessions quiet for 24 hours, drop off.

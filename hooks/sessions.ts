@@ -49,6 +49,72 @@ export async function configDir($: EngineInterface): Promise<string> {
   return `${home}/.claude`
 }
 
+/** Claude Code session ids behind each archived desktop-app session (`local_…`), read once. */
+const archivedCli = new Map<string, string[]>()
+
+/** Folders holding the desktop app's Code session records: one per signed-in account. */
+async function sessionRecordDirs($: EngineInterface): Promise<string[]> {
+  const local = await $.env.get('LOCALAPPDATA')
+  const home = await $.env.get('HOME')
+  const roots: string[] = []
+  if (local) roots.push(`${local}/Claude-Data`)
+  if (home) roots.push(`${home}/Library/Application Support/Claude`)
+  const dirs: string[] = []
+  const subdirs = async (dir: string) =>
+    (await $.fs.list(dir).catch(() => [])).filter(entry => entry.kind === 'dir').map(entry => `${dir}/${entry.name}`)
+  for (const root of roots) {
+    // <root>/[<profile>/]claude-code-sessions/<org>/<account>/
+    for (const base of [root, ...(await subdirs(root))]) {
+      for (const org of await subdirs(`${base}/claude-code-sessions`)) dirs.push(...(await subdirs(org)))
+    }
+  }
+
+  return dirs
+}
+
+/**
+ * The Claude Code session ids of sessions archived in the desktop app. The app
+ * lists archived sessions by their `local_…` id in `archived-sessions.idx`;
+ * each one's record names the Claude Code session (transcript) behind it.
+ */
+export async function archivedSessions($: EngineInterface): Promise<Set<string>> {
+  const archived = new Set<string>()
+  for (const dir of await sessionRecordDirs($)) {
+    for (const id of archivedIn(await $.fs.read(`${dir}/archived-sessions.idx`).catch(() => ''))) {
+      let cli = archivedCli.get(id)
+      if (cli === undefined) {
+        cli = cliIdsOf(await $.fs.read(`${dir}/${id}.json`).catch(() => ''))
+        archivedCli.set(id, cli)
+      }
+      for (const one of cli) archived.add(one)
+    }
+  }
+
+  return archived
+}
+
+/** The `local_…` ids an `archived-sessions.idx` lists; nothing if it can't be read. */
+export function archivedIn(index: string): string[] {
+  try {
+    const ids = (JSON.parse(index || '{}') as { archived?: unknown }).archived
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string' && /^local_[\w-]+$/.test(id)) : []
+  } catch {
+    return []
+  }
+}
+
+/** The Claude Code session ids a desktop-app session record names. */
+export function cliIdsOf(record: string): string[] {
+  try {
+    const parsed = JSON.parse(record) as Record<string, unknown>
+    return [parsed.cliSessionId, parsed.lastAssistantCliSessionId].filter(
+      (value, i, all): value is string => typeof value === 'string' && all.indexOf(value) === i,
+    )
+  } catch {
+    return []
+  }
+}
+
 function ago(ms: number): string {
   const min = Math.floor(ms / 60_000)
 
@@ -208,6 +274,11 @@ export async function readSessions($: EngineInterface, now: number) {
     }
   }
 
+  // Archived sessions still link a group together above, but aren't listed.
+  const archived = await archivedSessions($).catch(() => new Set<string>())
+  const shown = members.filter(member => !archived.has(member.file.id))
+  members.length = 0
+  members.push(...shown)
   const rank = (r: Role) => (r === 'master' ? 0 : 1)
   members.sort((a, b) => rank(a.role) - rank(b.role) || b.file.mtime - a.file.mtime)
   const views: WorkView[] = []

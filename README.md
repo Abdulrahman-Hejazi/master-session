@@ -109,8 +109,9 @@ It opens by itself in a master and in each sub-session it started, and lists the
 Groups are found from the app's own records in `~/.claude/projects`, read-only: a sub-session's
 first prompt names its group's shared notes folder (or comes from the session that started
 it), and a master is a registered session or one that started sessions, linked by those notes
-folders or by the titles it started sessions with. Sessions quiet for more than 24 hours drop
-off. In a session outside any group the pane lists sessions active in the last 30 minutes.
+folders or by the titles it started sessions with. Sessions you archive in the desktop app,
+and sessions quiet for more than 24 hours, drop off the pane, `/status` and `/sub-sessions`.
+In a session outside any group the pane lists sessions active in the last 30 minutes.
 
 In a sub-session the plugin adds a short note to the system prompt asking the model to keep its
 task list current, because that list is what the percentage measures.
