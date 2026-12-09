@@ -15,6 +15,9 @@ const view = (over: Partial<WorkView>): WorkView => ({
   total: 4,
   percent: 0.25,
   current: '',
+  steps: [],
+  finished: [],
+  queued: 0,
   folders: [],
   files: [],
   ...over,
@@ -36,4 +39,8 @@ test('rows needing attention come first, and the overview counts them', () => {
   const working = view({ id: 'k' })
   expect(byAttention([quiet, waiting, working]).map(one => one.id)).toEqual(['k', 'w', 'q'])
   expect(overview([quiet, waiting, working])).toBe('1 working · 1 waiting · 1 quiet · 3/9 steps')
+})
+
+test('the overview counts queued messages across the group', () => {
+  expect(overview([view({ queued: 2 }), view({ id: 'b', queued: 1 })])).toBe('2 working · 3 queued · 2/8 steps')
 })

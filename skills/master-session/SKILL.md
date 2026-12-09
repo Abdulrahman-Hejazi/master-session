@@ -167,7 +167,8 @@ meant, or the ask itself is unclear.
 ## 7. The group pane (master-session plugin)
 
 The plugin keeps a pane open in the master and in every sub-session it started: each
-session's state, current step, task-list progress, and the folders and files it is touching.
+session's state, how many messages are queued for it, its task list with each step marked done or not, the steps it finished
+earlier, and the folders and files it is touching.
 The user can check the group from anywhere with `/subs` (or `/sub-sessions`): the same
 summary as text, which works from the mobile app (it shows no panes), and it reopens the pane.
 

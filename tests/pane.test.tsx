@@ -12,6 +12,7 @@ import {
   parseTranscript,
   startedTitles,
   progressOf,
+  stepsOf,
 } from '../hooks/parse'
 
 const PANE = {
@@ -42,6 +43,9 @@ const view = (over: Partial<WorkView>): WorkView => ({
   total: 4,
   percent: 0.5,
   current: 'Add refund endpoint',
+  steps: [],
+  finished: [],
+  queued: 0,
   folders: ['scripts'],
   files: [{ path: 'scripts/refunds.ts', action: 'write', at: 1 }],
   ...over,
@@ -54,7 +58,7 @@ function seed(on: On, state: {
 }) {
   on('state.get', (_, e, next) => {
     if (e.key === 'sessions' && state.sessions) {
-      return { value: { value: { shape: 'sessions-2', value: state.sessions }, version: 1 } }
+      return { value: { value: { shape: 'sessions-4', value: state.sessions }, version: 1 } }
     }
     if (e.key === 'me' && state.me) {
       return { value: { value: { shape: 'me-1', value: state.me }, version: 1 } }
@@ -220,4 +224,61 @@ test('a transcript tail gives the title, files and task list', async () => {
   expect(parsed.title).toBe('Search')
   expect(parsed.files[0]?.action).toBe('edit')
   expect(progressOf(parsed.plan, parsed.isTurnEnded).current).toBe('do x')
+})
+
+const turn = (stop: string, content: unknown[]) =>
+  JSON.stringify({ type: 'assistant', message: { stop_reason: stop, content } })
+const ask = JSON.stringify({ type: 'user', message: { content: 'next' } })
+const plan = (items: [string, string][]) => ({
+  type: 'tool_use',
+  name: 'mcp__ccd_turn__update_plan',
+  input: { items: items.map(([content, status]) => ({ content, status })) },
+})
+
+test('a new task list keeps the steps the old one finished, the last one checked off at the turn end', async () => {
+  const parsed = parseTranscript(
+    [
+      turn('tool_use', [plan([['Fix login', 'completed'], ['Ship it', 'in_progress']])]),
+      turn('end_turn', [{ type: 'text', text: 'Done.' }]),
+      ask,
+      turn('tool_use', [plan([['Add export', 'in_progress'], ['Test export', 'pending']])]),
+    ].join('\n'),
+  )
+
+  expect(parsed.finished).toEqual(['Ship it', 'Fix login'])
+  expect(parsed.plan.map(step => step.content)).toEqual(['Add export', 'Test export'])
+})
+
+test('TodoWrite resending the same list is not counted twice, and unfinished steps are not "done"', async () => {
+  const todo = (todos: [string, string][]) => ({
+    type: 'tool_use',
+    name: 'TodoWrite',
+    input: { todos: todos.map(([content, status]) => ({ content, status })) },
+  })
+  const parsed = parseTranscript(
+    [
+      turn('tool_use', [todo([['a', 'in_progress'], ['b', 'pending']])]),
+      turn('tool_use', [todo([['a', 'completed'], ['b', 'in_progress']])]),
+      turn('tool_use', [todo([['c', 'in_progress']])]),
+    ].join('\n'),
+  )
+
+  expect(parsed.finished).toEqual(['a'])
+})
+
+test('the steps shown check off the last running step once the turn ended with nothing pending', async () => {
+  const steps = stepsOf([{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }], true)
+
+  expect(steps.map(step => step.status)).toEqual(['completed', 'completed'])
+})
+
+test('the queue is counted from the transcript: queued, taken in, removed, all taken', async () => {
+  const q = (operation: string) => JSON.stringify({ type: 'queue-operation', operation })
+  const count = (ops: string[]) => parseTranscript(ops.map(q).join('\n')).queued
+
+  expect(count(['enqueue', 'enqueue', 'enqueue', 'dequeue'])).toBe(2)
+  expect(count(['enqueue', 'remove'])).toBe(0)
+  expect(count(['enqueue', 'enqueue', 'popAll', 'enqueue'])).toBe(1)
+  // A tail read that starts after an enqueue never goes below zero.
+  expect(count(['dequeue', 'enqueue'])).toBe(1)
 })

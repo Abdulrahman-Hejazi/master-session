@@ -13,6 +13,9 @@ import {
   mastersIn,
   parseTranscript,
   progressOf,
+  stepsOf,
+  addFinished,
+  MAX_FINISHED,
   shortPath,
   startedTitles,
   type Parsed,
@@ -29,6 +32,8 @@ const HEAD_BYTES = 200_000
 const TAIL_BYTES = 3_500_000
 const SCAN_STEP = 4_000_000
 const MAX_SCANNED = 10
+/** Earlier conversations of an app session (one per /clear) read for finished steps. */
+const MAX_EARLIER = 3
 
 // Caches by transcript path. A reload empties them, which costs one re-read.
 /** The group a transcript's first prompt names: fixed once written. */
@@ -231,10 +236,24 @@ async function sessionView(
   file: Transcript,
   role: Role,
   now: number,
+  earlier: Transcript[] = [],
 ): Promise<WorkView> {
   const parsed = await tailOf($, file)
   const cwd = parsed.cwd ?? ''
   const progress = progressOf(parsed.plan, parsed.isTurnEnded)
+  // What the app session finished before: earlier task lists here, then in the
+  // conversations it had before each /clear, newest first.
+  let finished = parsed.finished
+  for (const one of earlier) {
+    if (finished.length >= MAX_FINISHED) break
+    const before = await tailOf($, one)
+    const last = stepsOf(before.plan, true)
+      .filter(step => step.status === 'completed' && step.content !== '')
+      .map(step => step.content)
+      .reverse()
+    // Older than everything so far, so it goes behind.
+    finished = addFinished(addFinished(before.finished, last), finished)
+  }
   const quiet = now - file.mtime
   const isActive = !parsed.isTurnEnded && quiet < ACTIVE_MS
   const status = parsed.isTurnEnded
@@ -253,8 +272,11 @@ async function sessionView(
     isActive,
     ...progress,
     current: progress.current || firstLine(parsed.lastText ?? ''),
+    steps: stepsOf(parsed.plan, parsed.isTurnEnded),
+    finished,
     folders: foldersOf(parsed.files, cwd),
     files: parsed.files.map(one => ({ ...one, path: shortPath(one.path, cwd) })),
+    queued: parsed.queued,
   }
 }
 
@@ -360,7 +382,10 @@ export async function readSessions($: EngineInterface, now: number) {
   listed.sort((a, b) => rank(a.role) - rank(b.role) || b.file.mtime - a.file.mtime)
   const views: WorkView[] = []
   for (const member of listed.slice(0, MAX_SESSIONS)) {
-    views.push(await sessionView($, member.file, member.role, now))
+    const earlier = siblings(member.file.id)
+      .filter(one => one.id !== member.file.id)
+      .slice(0, MAX_EARLIER)
+    views.push(await sessionView($, member.file, member.role, now, earlier))
   }
 
   const live = new Set(all.map(file => file.path))

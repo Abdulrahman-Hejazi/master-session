@@ -13,6 +13,8 @@ const FILE_ACTIONS: Record<string, string> = {
 }
 
 const MAX_FILES = 6
+/** Steps kept from earlier task lists. */
+export const MAX_FINISHED = 15
 
 type Args = Record<string, unknown>
 
@@ -67,6 +69,54 @@ export function applyPlan(plan: PlanStep[], tool: string, args: Args): PlanStep[
   return next
 }
 
+/**
+ * The task list as the person sees it: once a turn ended with nothing
+ * pending, the app has checked off the last running step.
+ */
+export function stepsOf(plan: PlanStep[], isTurnEnded: boolean): PlanStep[] {
+  const isAllButLast = isTurnEnded && !plan.some(step => step.status === 'pending')
+
+  return plan.map(step =>
+    isAllButLast && step.status === 'in_progress' ? { ...step, status: 'completed' } : step,
+  )
+}
+
+/**
+ * When a new task list replaces the old one, the old list's finished steps
+ * that the new one doesn't carry on, newest first. TodoWrite resends the
+ * same list with new marks, so steps it repeats are not counted twice.
+ */
+export function retired(old: PlanStep[], next: PlanStep[], isTurnEnded: boolean): string[] {
+  const kept = new Set(next.map(step => step.content))
+
+  return stepsOf(old, isTurnEnded)
+    .filter(step => step.status === 'completed' && step.content !== '' && !kept.has(step.content))
+    .map(step => step.content)
+    .reverse()
+}
+
+/** Adds newest-first entries in front, without repeats, capped. */
+export function addFinished(finished: string[], newer: string[]): string[] {
+  const out: string[] = []
+  for (const one of [...newer, ...finished]) if (!out.includes(one)) out.push(one)
+
+  return out.slice(0, MAX_FINISHED)
+}
+
+/**
+ * The queue's length after one of the transcript's queue-operation rows: a
+ * message is queued (enqueue), taken as the next prompt (dequeue), taken in
+ * mid-turn or deleted (remove), or all are taken at once (popAll). A tail
+ * read can start between an enqueue and its dequeue, so it never goes below 0.
+ */
+export function queuedAfter(queued: number, operation: unknown): number {
+  if (operation === 'enqueue') return queued + 1
+  if (operation === 'popAll' || operation === 'clear') return 0
+  if (operation === 'dequeue' || operation === 'remove') return Math.max(0, queued - 1)
+
+  return queued
+}
+
 /** Keeps the latest touch per path, newest first. */
 export function addTouch(files: Touch[], touch: Touch): Touch[] {
   return [touch, ...files.filter(one => one.path !== touch.path)].slice(0, MAX_FILES)
@@ -76,8 +126,12 @@ export type Parsed = {
   title?: string
   cwd?: string
   plan: PlanStep[]
+  /** Steps finished in task lists this transcript replaced, newest first. */
+  finished: string[]
   files: Touch[]
   lastText?: string
+  /** Messages in the session's queue at the end of the transcript. */
+  queued: number
   /** The last thing in the transcript is a reply that ended its turn. */
   isTurnEnded: boolean
 }
@@ -89,7 +143,10 @@ type Block = { type?: string; name?: string; input?: Args; text?: string }
  * half is skipped as unreadable) into what the pane needs.
  */
 export function parseTranscript(text: string): Parsed {
-  const out: Parsed = { plan: [], files: [], isTurnEnded: false }
+  const out: Parsed = { plan: [], finished: [], files: [], queued: 0, isTurnEnded: false }
+  // Whether a turn ended since the task list last changed: the app checks the
+  // running step off at that end, so a list replaced later had it done.
+  let endedSincePlan = false
   for (const line of text.split('\n')) {
     if (line.length < 2 || line[0] !== '{') continue
     let row: Args
@@ -102,6 +159,10 @@ export function parseTranscript(text: string): Parsed {
     else if (typeof row.agentName === 'string') out.title = row.agentName
     if (typeof row.cwd === 'string') out.cwd = row.cwd
     if (row.isSidechain === true) continue
+    if (row.type === 'queue-operation') {
+      out.queued = queuedAfter(out.queued, row.operation)
+      continue
+    }
     const at = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : 0
     const message = row.message as { content?: unknown; stop_reason?: unknown } | undefined
     if (row.type === 'user') {
@@ -110,6 +171,7 @@ export function parseTranscript(text: string): Parsed {
     }
     if (row.type !== 'assistant' || !message) continue
     out.isTurnEnded = message.stop_reason === 'end_turn'
+    if (out.isTurnEnded) endedSincePlan = true
     if (!Array.isArray(message.content)) continue
     for (const block of message.content as Block[]) {
       if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
@@ -117,7 +179,12 @@ export function parseTranscript(text: string): Parsed {
       }
       if (block.type !== 'tool_use' || typeof block.name !== 'string') continue
       const args = block.input ?? {}
-      out.plan = applyPlan(out.plan, block.name, args)
+      const plan = applyPlan(out.plan, block.name, args)
+      if (plan !== out.plan) {
+        out.finished = addFinished(out.finished, retired(out.plan, plan, endedSincePlan))
+        out.plan = plan
+        endedSincePlan = false
+      }
       const touch = touchOf(block.name, args, at)
       if (touch) out.files = addTouch(out.files, touch)
     }

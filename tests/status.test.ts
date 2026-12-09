@@ -14,6 +14,9 @@ const SESSION: WorkView = {
   total: 7,
   percent: 5 / 7,
   current: 'Add invoice export',
+  steps: [],
+  finished: [],
+  queued: 0,
   folders: [],
   files: [],
 }
@@ -22,7 +25,7 @@ const SESSION: WorkView = {
 // group's summary is /subs.
 test('/status is left as it is, even in a master', async ($, on) => {
   on('state.get', (_, e, next) => {
-    if (e.key === 'sessions') return { value: { value: { shape: 'sessions-2', value: [SESSION] }, version: 1 } }
+    if (e.key === 'sessions') return { value: { value: { shape: 'sessions-4', value: [SESSION] }, version: 1 } }
     if (e.key === 'me') {
       return { value: { value: { shape: 'me-1', value: { role: 'master', groups: [] } }, version: 1 } }
     }

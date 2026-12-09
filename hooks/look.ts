@@ -35,6 +35,9 @@ export function stateLabel(view: WorkView): string {
   }
 }
 
+/** "1 queued", "3 queued": messages waiting for a busy session. */
+export const queuedLabel = (queued: number) => `${queued} queued`
+
 /** Theme colours: colour only where the state asks for attention. */
 export const STATE_COLOR: Record<State, 'success' | 'warning' | 'subtle' | 'error'> = {
   working: 'success',
@@ -54,13 +57,15 @@ export function byAttention(views: readonly WorkView[]): WorkView[] {
     .map(one => one.view)
 }
 
-/** One line over the list: counts by state, and the group's steps done. */
+/** One line over the list: counts by state, messages queued, and the group's steps done. */
 export function overview(views: readonly WorkView[]): string {
   const counts = new Map<State, number>()
   for (const view of views) counts.set(stateOf(view), (counts.get(stateOf(view)) ?? 0) + 1)
   const parts = (['working', 'waiting', 'failed', 'quiet', 'done'] as const)
     .filter(state => counts.has(state))
     .map(state => `${counts.get(state)} ${state}`)
+  const queued = views.reduce((sum, view) => sum + view.queued, 0)
+  if (queued > 0) parts.push(queuedLabel(queued))
   const done = views.reduce((sum, view) => sum + view.done, 0)
   const total = views.reduce((sum, view) => sum + view.total, 0)
   if (total > 0) parts.push(`${done}/${total} steps`)

@@ -18,13 +18,14 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
-import type { AgentWork, Role, WorkView } from '../types'
+import type { AgentWork, Role, StepStatus, WorkView } from '../types'
 import {
   addTouch,
   applyPlan,
   firstLine,
   foldersOf,
   progressOf,
+  stepsOf,
   shortPath,
   touchOf,
 } from './parse'
@@ -39,7 +40,7 @@ import {
   type Folders,
 } from './guard'
 import { configDir, knownSiblings, readSessions } from './sessions'
-import { STATE_COLOR, byAttention, overview, stateLabel, stateOf } from './look'
+import { STATE_COLOR, byAttention, overview, queuedLabel, stateLabel, stateOf } from './look'
 import { summaryText } from './summary'
 
 const PANE = 'sub-sessions'
@@ -52,10 +53,10 @@ const REFRESH_MS = 30_000
 // Change a tag when that value's fields change: it declines what an
 // earlier version stored, which outlives a reload.
 const sessions = atom({ plugin: 'master-session', key: 'sessions' } as const, [], {
-  shape: 'sessions-2',
+  shape: 'sessions-4',
 })
 const agents = atom({ plugin: 'master-session', key: 'agents' } as const, [], {
-  shape: 'agents-2',
+  shape: 'agents-4',
 })
 const agentWork = atom({ plugin: 'master-session', key: 'agentWork' } as const, {}, {
   shape: 'work-1',
@@ -63,6 +64,8 @@ const agentWork = atom({ plugin: 'master-session', key: 'agentWork' } as const, 
 const me = atom({ plugin: 'master-session', key: 'me' } as const, { role: 'none', groups: [] }, {
   shape: 'me-1',
 })
+
+const STEP_MARK: Record<StepStatus, string> = { completed: '✓', in_progress: '▸', pending: '○' }
 
 let isRefreshing = false
 let openedFor: Role = 'none'
@@ -85,8 +88,11 @@ function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
     ...progress,
     percent: progress.percent ?? (agent.status === 'completed' ? 1 : null),
     current: progress.current || firstLine(agent.label),
+    steps: stepsOf(work?.plan ?? [], isFinished),
+    finished: [],
     folders: foldersOf(files, agent.cwd),
     files: files.map(one => ({ ...one, path: shortPath(one.path, agent.cwd) })),
+    queued: 0,
   }
 }
 
@@ -381,12 +387,31 @@ export const register: Register = on => {
         <Box key={view.id} flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between" gap={1}>
             <Text bold={!isSettled} dimColor={isSettled} wrap="truncate-end">{view.title}</Text>
-            <Text color={STATE_COLOR[state]}>{stateLabel(view)}</Text>
+            <Text>
+              {view.queued > 0 && <Text color="warning">{`${queuedLabel(view.queued)} · `}</Text>}
+              <Text color={STATE_COLOR[state]}>{stateLabel(view)}</Text>
+            </Text>
           </Box>
           <Box flexDirection="column" paddingLeft={2}>
             {view.percent !== null && bar(view, view.percent)}
-            {view.current !== '' && (
+            {view.steps.map((step, i) => (
+              <Text
+                key={`step-${i}`}
+                bold={step.status === 'in_progress' && !isSettled}
+                dimColor={step.status === 'pending' || isSettled}
+                wrap="truncate-end"
+              >
+                <Text color={step.status === 'completed' ? 'success' : undefined}>{STEP_MARK[step.status]}</Text>
+                {` ${firstLine(step.content, 140)}`}
+              </Text>
+            ))}
+            {view.steps.length === 0 && view.current !== '' && (
               <Text dimColor={isSettled} wrap="wrap">{firstLine(view.current, 140)}</Text>
+            )}
+            {view.finished.length > 0 && (
+              <Text dimColor wrap="truncate-end">
+                {`Done earlier · ${view.finished.length}: ${view.finished.slice(0, 2).map(one => firstLine(one, 60)).join(' · ')}`}
+              </Text>
             )}
             {view.percent === null && view.current === '' && <Text dimColor>No task list yet</Text>}
             {view.folders.length > 0 && (

@@ -99,11 +99,13 @@ skill applies there and nowhere else.
 
 It opens by itself in a master and in each sub-session it started, and lists the group:
 
-- a line on top with how many sessions are working, waiting for you, or quiet, and the group's
-  steps done
+- a line on top with how many sessions are working, waiting for you, or quiet, how many messages
+  are queued for them, and the group's steps done
 - per session, most urgent first: its name and state (**Working**, **Waiting · 5m** once its turn
-  ended, **Quiet · 2h**, **Done**), a progress bar from its task list, what it is doing now, the
-  folders it works in, and the file it touched last
+  ended, **Quiet · 2h**, **Done**), how many messages wait in its queue (**2 queued**: sent while it was
+  busy, not yet taken in), a progress bar, every step of its task list marked done (✓),
+  running (▸) or not started (○), what it finished in earlier task lists (earlier requests, and
+  conversations before a `/clear`), the folders it works in, and the file it touched last
 - the subagents of the session it is open in, when there are any
 
 Groups are found from the app's own records in `~/.claude/projects`, read-only: a sub-session's
@@ -120,7 +122,8 @@ task list current, because that list is what the percentage measures.
 
 ## Commands
 
-- `/subs` (or its longer name `/sub-sessions`): the group's summary as text, so you can check
+- `/subs` (or its longer name `/sub-sessions`): the group's summary as text, each session with
+  its full task list and its latest finished steps from earlier task lists, so you can check
   the group from the mobile app over Remote Control, which shows no panes. It also reopens the
   pane, and answers while the session is busy. (Claude Code's own `/status` can't carry the
   summary: the desktop app handles `/status` itself, so a plugin never sees it.)
