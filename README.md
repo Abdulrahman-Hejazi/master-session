@@ -130,6 +130,41 @@ task list current, because that list is what the percentage measures.
 - `/master-session:master-session` (or `/master-session` for a hand-copied skill), with `off`
   to undo: register or unregister this session as the master and load its rules.
 
+## What it reads, writes and changes
+
+Everything stays on your computer. The plugin sends nothing over the network, runs no programs,
+and calls no model.
+
+**Reads** (read-only, every 30 seconds while a session is open):
+
+- your Claude Code session transcripts in `~/.claude/projects` (or `CLAUDE_CONFIG_DIR`), only
+  ones that changed recently: the newest few megabytes for titles, task lists, files touched and
+  queued messages, and the whole file, a few megabytes at a time, for which group it belongs to
+- the desktop app's session records and its archive list, in
+  `%LOCALAPPDATA%\Claude-Data\…\claude-code-sessions` on Windows or
+  `~/Library/Application Support/Claude` on macOS, to group a session's conversations and skip
+  archived ones
+- the registry file, `~/.claude/master-sessions.txt`
+- the subagents of the session it runs in, as Claude Code lists them, and the files and task
+  lists their tool calls name (kept in the session's memory, not on disk)
+- environment variables that locate those folders (`CLAUDE_CONFIG_DIR`, `USERPROFILE`, `HOME`,
+  `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`)
+- in a master only: whether a path the Grep tool is about to search is a file or a folder
+
+**Writes** one file: `~/.claude/master-sessions.txt`, the list of master sessions, changed only
+when you register a session or hand the role back (and to renew an entry's date while it is in
+use).
+
+**Changes in a session:**
+
+- in a registered master, it refuses tool calls the guard blocks (see [The guard](#the-guard));
+  every other session's tool calls pass untouched
+- it adds a short section to the system prompt: in a master, a reminder of the skill; in a
+  sub-session, a note to keep its task list current
+- it opens the pane and adds the `/subs` and `/sub-sessions` commands
+
+It does not change your settings, permissions or other plugins.
+
 ## License
 
 MIT
