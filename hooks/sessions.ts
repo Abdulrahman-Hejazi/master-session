@@ -47,8 +47,12 @@ const agentWork = atom({ plugin: 'master-session', key: 'agentWork' } as const, 
 })
 
 // Caches by transcript path. A reload empties them, which costs one re-read.
-/** The group a transcript's first prompt names: fixed once written. `size` is the file's when it was read. */
-const heads = new Map<string, { size: number; group: string | null }>()
+/**
+ * The group a transcript's first prompts name, as a session's first conversation
+ * and as any other: fixed once written. `size` is the file's when it was read.
+ */
+type Head = { size: number; asFirst: string | null; asOther: string | null }
+const heads = new Map<string, Head>()
 /** Parsed tails, kept while the file's size is unchanged. */
 const tails = new Map<string, { size: number; parsed: Parsed }>()
 /** Whole-file scans, read on a few megabytes a refresh until caught up. */
@@ -228,18 +232,18 @@ async function listTranscripts($: EngineInterface, root: string) {
 }
 
 /** Null when the transcript's head names no group, undefined when it can't be read. */
-async function headGroup($: EngineInterface, file: Transcript): Promise<string | null | undefined> {
+async function headGroup($: EngineInterface, file: Transcript, as: 'asFirst' | 'asOther') {
   const kept = heads.get(file.path)
   // A young transcript may not hold its brief yet: read it again once it has grown.
-  if (kept && (kept.group !== null || kept.size >= HEAD_BYTES || kept.size === file.size)) return kept.group
+  if (kept && (kept[as] !== null || kept.size >= HEAD_BYTES || kept.size === file.size)) return kept[as]
   const text = await $.fs
     .read(file.path, { offset: 0, length: Math.min(file.size, HEAD_BYTES) })
     .catch(() => undefined)
   if (text === undefined) return undefined
-  const group = groupOfHead(text)
-  heads.set(file.path, { size: file.size, group })
+  const head: Head = { size: file.size, asFirst: groupOfHead(text), asOther: groupOfHead(text, false) }
+  heads.set(file.path, head)
 
-  return group
+  return head[as]
 }
 
 /** Reads a few more steps of a transcript, and answers what it has found so far. */
@@ -361,17 +365,17 @@ async function lookAround($: EngineInterface, now: number, isOwnKept = false) {
    */
   const startedInOf = async (file: Transcript): Promise<string | null | undefined> => {
     const [firstId] = app.siblingsOf.get(file.id) ?? []
-    const first = firstId === undefined ? file : listedById.get(firstId)
-    const group = first && (await headGroup($, first))
+    if (firstId === undefined) return (await headGroup($, file, 'asOther')) ?? undefined
+    const first = listedById.get(firstId)
 
-    return firstId === undefined ? (group ?? undefined) : group
+    return first && headGroup($, first, 'asFirst')
   }
-  /** The group the app session belongs to: with its first conversation gone, a later one may name it. */
+  /** The group the app session belongs to: with its first conversation gone, a brief in a later one may name it. */
   const groupOf = async (file: Transcript) => {
     const startedIn = await startedInOf(file)
     if (startedIn !== undefined) return startedIn
     for (const one of [file, ...siblings(file.id)]) {
-      const group = await headGroup($, one)
+      const group = await headGroup($, one, 'asOther')
       if (group) return group
     }
     return null

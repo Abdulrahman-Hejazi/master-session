@@ -36,6 +36,9 @@ export const ends = row({ type: 'assistant', message: { stop_reason: 'end_turn',
 export const notes = (group: string) => `Shared notes folder for this group of sessions: C:\\notes\\side-session-notes\\${group}`
 export const BRIEF = prompt(notes(GROUP))
 export const starts = (group: string) => says('mcp__ccd_session__start_session', { title: 'billing-api', prompt: notes(group) })
+/** The prompt another session's message makes. */
+export const report = (from: string, text = 'Done') =>
+  prompt(`Another Claude session sent a message:\n<cross-session-message from="${from}" from-name="web-app">\n${text}\n</cross-session-message>`)
 export const record = (conversations: string[], title: string) =>
   JSON.stringify({ cliSessionId: conversations[conversations.length - 1], priorCliSessionIds: conversations.slice(0, -1), title })
 export const status = (over: Partial<LiveStatus>): LiveStatus => ({

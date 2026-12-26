@@ -166,6 +166,28 @@ Review the plan.`,
   expect(groupOfHead(quoted)).toBe(null)
 })
 
+test("another session's message is a brief only when it opens the session's first conversation", () => {
+  const row = (type: string, content: unknown) => JSON.stringify({ type, message: { content } })
+  const message = (text: string) =>
+    row('user', `Another Claude session sent a message:\n<cross-session-message from="${GROUP}" from-name="web-app">\n${text}`)
+  const brief = `Shared notes folder for this group of sessions: C:\\notes\\side-session-notes\\${GROUP}`
+  const head = (...rows: string[]) => [JSON.stringify({ type: 'bridge-session' }), ...rows].join('\n')
+
+  expect(groupOfHead(head(message('Review the plan.')))).toBe(GROUP)
+  expect(groupOfHead(head(row('user', 'hi'), message('Done')))).toBe(null)
+  expect(groupOfHead(head(row('user', 'hi'), row('user', 'go on'), message('Done')))).toBe(null)
+  // Nor one that quotes a brief.
+  expect(groupOfHead(head(row('user', 'hi'), message(brief)))).toBe(null)
+  // A prompt with a picture is a list, and comes first all the same.
+  expect(groupOfHead(head(row('user', [{ type: 'text', text: 'look' }]), message('Done')))).toBe(null)
+  expect(groupOfHead(head(row('assistant', []), message('Done')))).toBe(null)
+
+  // In a conversation not known to be the first, no message counts; the app's own brief does.
+  expect(groupOfHead(head(message('Review the plan.')), false)).toBe(null)
+  expect(groupOfHead(head(message(brief)), false)).toBe(null)
+  expect(groupOfHead(head(row('user', 'hi'), row('user', brief)), false)).toBe(GROUP)
+})
+
 test('group mentions, start_session calls and the registry are found', async () => {
   const line = JSON.stringify({
     type: 'assistant',

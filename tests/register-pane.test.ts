@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { APP, BRIEF, MASTER_FILE, PROJECT, RECORDS, REGISTRY, SUB, T0, prompt, record, row, world, type Engine, type On } from './world'
+import { APP, BRIEF, GROUP, HOUR, LIVE, MASTER_FILE, PEER, PROJECT, RECORDS, REGISTRY, SUB, T0, prompt, record, report, row, starts, world, type Engine, type On } from './world'
 
 const MINUTES = 60_000
 const PANE = 'sub-sessions'
@@ -146,6 +146,89 @@ test('a session named into a group by its third prompt is one from that turn on'
 
   expect(await notesOf($)).toEqual(['master-session:sub-session'])
   expect(at.panes).toHaveLength(1)
+})
+
+/** A session that cleared into conversation 1; `first`, its first conversation, was last used `hours` ago. */
+function clearedWorld(on: On, first: string | null, hours: number, second = prompt('Next')) {
+  const at = world(on, {
+    files: {
+      [`${PROJECT}/conversation-1.jsonl`]: second,
+      [`${RECORDS}/${APP}.json`]: record(['conversation-0', 'conversation-1'], 'platform'),
+    },
+  })
+  if (first !== null) at.put(`${PROJECT}/conversation-0.jsonl`, first, T0 - hours * HOUR)
+  base(on)
+  return at
+}
+const published = (at: ReturnType<typeof world>) => [...at.disk.keys()].filter(path => path.startsWith(LIVE))
+
+for (const hours of [1, 25]) {
+  test(`a session outside any group that got a message stays outside, ${hours} h later`, async ($, on) => {
+    const at = clearedWorld(on, prompt('hello') + report(PEER), hours)
+    await start($)
+    await $.turn.start({ text: 'Next', turnId: 't1' })
+    await at.clock.advance(1_000)
+    expect(await notesOf($)).toEqual([])
+    expect(published(at)).toEqual([])
+    expect(at.panes).toEqual([])
+  })
+
+  test(`an unregistered master is no sub-session for a report, ${hours} h later`, async ($, on) => {
+    const at = clearedWorld(on, prompt('Coordinate') + starts(APP) + report(PEER), hours)
+    await start($)
+    await $.turn.start({ text: 'Next', turnId: 't1' })
+    await at.clock.advance(1_000)
+    expect(await notesOf($)).toEqual([])
+    // Its start_session calls count for a day.
+    expect(published(at)).toEqual(hours < 24 ? [`${LIVE}/${APP}.json`] : [])
+    if (hours < 24) expect(at.last()).toMatchObject({ role: 'master', startedIn: null, groups: [APP] })
+  })
+
+  test(`a registered master stays one that nobody started after a report, ${hours} h later`, async ($, on) => {
+    const at = clearedWorld(on, prompt('Coordinate') + starts(APP) + report(PEER), hours)
+    at.put(REGISTRY, 'conversation-1\t2026-12-05\n')
+    await start($)
+    await $.turn.start({ text: 'Next', turnId: 't1' })
+    await at.clock.advance(1_000)
+    expect(await notesOf($)).toEqual(['master-session:master'])
+    expect(at.last()).toMatchObject({ role: 'master', startedIn: null, groups: [APP] })
+  })
+
+  for (const [kind, brief] of [['brief', BRIEF], ['message', report(GROUP, 'Review the plan.')]] as const) {
+    test(`a sub-session started by a ${kind} is one after a /clear, ${hours} h later`, async ($, on) => {
+      const at = clearedWorld(on, brief + report(PEER), hours, report(PEER))
+      await start($)
+      await $.turn.start({ text: 'Next', turnId: 't1' })
+      await at.clock.advance(1_000)
+      expect(await notesOf($)).toEqual(['master-session:sub-session'])
+      expect(at.last()).toMatchObject({ role: 'sub', startedIn: GROUP, groups: [GROUP] })
+    })
+  }
+}
+
+test('a session opened by a message is a sub-session once the app lists it', async ($, on) => {
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: report(GROUP, 'Review the plan.') } })
+  base(on)
+  await start($)
+  await $.turn.start({ text: 'Review the plan.', turnId: 't1' })
+  await at.clock.advance(1_000)
+  // Until then it could be a report that opens a later conversation.
+  expect(await notesOf($)).toEqual([])
+
+  at.put(`${RECORDS}/${APP}.json`, record(['conversation-1'], 'billing-api'))
+  await edit($)
+  await at.clock.advance(1_000)
+  expect(await notesOf($)).toEqual(['master-session:sub-session'])
+  expect(at.last()).toMatchObject({ role: 'sub', startedIn: GROUP })
+})
+
+test('with its first conversation gone, a report that opens a later one makes no sub-session', async ($, on) => {
+  const at = clearedWorld(on, null, 0, report(PEER))
+  await start($)
+  await $.turn.start({ text: 'Next', turnId: 't1' })
+  await at.clock.advance(1_000)
+  expect(await notesOf($)).toEqual([])
+  expect(published(at)).toEqual([])
 })
 
 test('registering opens the pane as a master, and off takes the role back', async ($, on) => {

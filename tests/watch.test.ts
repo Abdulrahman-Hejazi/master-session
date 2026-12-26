@@ -703,6 +703,21 @@ test('a sub-session that started others keeps its master, though it read the not
   expect(titles(group)).toContain('platform')
 })
 
+test('a master that got a report as its second prompt is in the middle, and nobody started it', async (_, on) => {
+  const { $, at } = host(on)
+  at.disk.put(`C:/cfg${hosts}/master-sessions.txt`, 'master-2\n')
+  at.list(APP, [OWN], 'billing-api')
+  at.list(MASTER, ['master-1', 'master-2'], 'platform')
+  at.transcript(OWN, BRIEF + working)
+  at.transcript('master-1', prompt('Coordinate') + report(APP) + starts(GROUP), at.clock.now() - 25 * HOUR)
+  at.transcript('master-2', prompt('Next'))
+  for (const useFiles of [true, false]) {
+    const group = await readGroup($, at.clock.now(), { useFiles })
+    expect(group.center).toMatchObject({ id: 'master-2', title: 'platform', role: 'master', startedIn: null })
+    expect(titles(group)).toEqual(['billing-api'])
+  }
+})
+
 test('a report that opens a later conversation of the master is not its brief', async (_, on) => {
   const { $, at } = host(on)
   at.list(PEER, [OWN], 'web-app')
