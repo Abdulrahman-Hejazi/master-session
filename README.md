@@ -118,7 +118,8 @@ on top counts how many of them are working, waiting and idle.
 
 A question written as plain text at the end of a turn, with no steps left, shows as idle. A
 working session that shows no sign of life for 3 minutes, because it crashed for example, turns
-idle too.
+idle too, and so does one that needs your OK or has a question after 10 minutes, for example when
+the app was closed.
 
 A dot gliding along a line for a second is a message from one session to another. Several sent
 together travel as one dot with their number on it. Between two sub-sessions a dashed line shows
@@ -153,7 +154,8 @@ pane shows the current one (a cleared master also stays registered).
 
 - Archived sessions don't show, the master included. Archiving, unarchiving or renaming a session
   shows within 30 seconds.
-- Sub-sessions quiet for more than 24 hours drop off. The session you are in and its master stay.
+- Sub-sessions quiet for more than 24 hours drop off. The session you are in and its master stay,
+  and so does an open session that needs your OK or has a question.
 - At most 12 sessions show around the middle, the most recently active ones.
 - A session still running an older version of the plugin shows too, from its transcript, which is
   read every 30 seconds. Its subagents and context are missing, and so is whether it needs your OK,
@@ -207,7 +209,7 @@ to the model's context. (Claude Code's own `/status` can't carry it: the desktop
   ```
 
   In a sub-session, its master comes first, marked ★, and isn't counted. In a sub-session that
-  started sessions of its own, it is counted.
+  started sessions of its own, the master is counted.
 - `/subs <name>`: one session's details. Part of the name is enough; if several sessions match, it
   lists them. It opens no pane.
 
@@ -241,7 +243,9 @@ to the model's context. (Claude Code's own `/status` can't carry it: the desktop
   The pane is off in every session. Turn it back on with /subs on.
   ```
 - `/subs on`: turns it back on, and opens it in this session. Panes it closed in other sessions
-  don't come back by themselves: `/subs` there opens them again. It answers:
+  don't come back by themselves: `/subs` there opens them again. A session that needs your OK or
+  has a question shows it again within a minute. One that stopped on an error shows as idle until
+  something happens in it. It answers:
 
   ```
   The pane is on.
@@ -253,7 +257,8 @@ to the model's context. (Claude Code's own `/status` can't carry it: the desktop
 
 The plugin itself sends nothing over the network, runs no programs, and calls no model. What it
 writes stays on your computer. When you use `/subs` from the mobile app, Claude Code's Remote
-Control carries the answer to your phone: session names, steps, folders and file paths.
+Control carries the answer to your phone: session names and states, steps, folders and file paths,
+the names and states of subagents, and how full the context is.
 
 It calls one tool, the desktop app's own `open_session_in`, and only when you press **Open
 session**: it passes the session's id and whether to show it in the main pane or beside this one.
@@ -291,8 +296,10 @@ resume.
   ones; the transcripts and the app's records every 30 seconds
 - while the list is shown: the transcripts and the app's records every 30 seconds
 - each time you run `/subs`, except `/subs off`
-- the plugin's settings: at most every 5 seconds while a pane is shown, and before each status file
-  is written; the status folder also when a session starts, for the clean-up described below
+- the plugin's settings: at most every 5 seconds while a pane is shown, on `/subs`, when a session
+  checks its group, and each time a session in a group considers writing its status file (at most
+  once a second), with the pane off too
+- when a session starts: the status folder, for the clean-up described below
 - in every session, to find out whether it is in a group: the transcripts and the app's records
   when it starts, in its first turns, after a `/clear` or a resume, and when it registers or starts
   another session. A sub-session whose master isn't found yet looks again every 30 seconds,
@@ -319,7 +326,7 @@ resume.
   - It never holds the text of a message, a prompt or a reply, the contents of a file, or what a
     search looked for.
   - It is written when something in it changes, at most once a second, and once a minute while the
-    session works. With the pane off nothing is written.
+    session works, needs your OK or has a question. With the pane off nothing is written.
   - It is removed when its session leaves the group, for example when you resume another
     conversation in it. Closing or archiving a session, or `/subs off`, leaves the file. Each
     session that starts deletes the ones untouched for 24 hours: only files in that folder that
