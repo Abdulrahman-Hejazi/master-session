@@ -13,6 +13,9 @@ const steps = (...contents: string[]): PlanStep[] =>
   })
 const sub = (title: string, over: Partial<LiveStatus> = {}): LiveStatus =>
   status({ id: title, appId: `local_app-${title}`, groups: [APP], startedIn: APP, title, at: T0, ...over })
+/** The text as a surface draws it: every line that goes on in its block ends in a hard break. */
+const broken = (text: string) => text.replace(/([^\n])\n(?=[^\n])/g, '$1  \n')
+const LINE = / {2}\n|\n/
 const queued = (id: string): LiveMessage => ({ id, direction: 'received', peer: APP, at: T0 })
 
 const BILLING = sub('billing-api', { state: 'working', steps: steps('✓ a', '✓ b', '▸ Fix the rounding', 'd') })
@@ -44,13 +47,13 @@ const inSub = (others: LiveStatus[], center: LiveStatus | null = MASTER) =>
 
 test('the summary counts the sessions, then gives each one that is not idle a line', async () => {
   expect(summaryText(groupOf(SIX))).toBe(
-    `6 sessions: 1 waiting, 2 working, 3 idle
+    broken(`6 sessions: 1 waiting, 2 working, 3 idle
 
 ! auth-service 3/5: needs your OK
 ▸ billing-api 2/4: Fix the rounding
 ▸ search 1/4: Compare three index designs
 
-Idle: web-app, infra, mobile-app`,
+Idle: web-app, infra, mobile-app`),
   )
 })
 
@@ -67,7 +70,7 @@ test('a session without a task list has no steps, and one that waits says why', 
     sub('c', { state: 'waiting', why: 'error' }),
     sub('d', { state: 'waiting', why: 'steps', steps: steps('✓ x', 'y', 'z') }),
   ]
-  expect(summaryText(groupOf(others)).split('\n').slice(2)).toEqual([
+  expect(summaryText(groupOf(others)).split(LINE).slice(2)).toEqual([
     '! b: has a question',
     '! c: stopped on an error',
     '! d 1/3: 2 steps left',
@@ -83,7 +86,7 @@ test('queued messages are said at the end, of an idle session too, and never twi
     // Taken in already.
     sub('c', { messages: [{ ...queued('1'), takenAt: T0 }] }),
   ]
-  expect(summaryText(groupOf(others)).split('\n').slice(2)).toEqual([
+  expect(summaryText(groupOf(others)).split(LINE).slice(2)).toEqual([
     '▸ billing-api 2/4: Fix the rounding · 2 queued',
     '▸ a: working · 1 queued',
     '',
@@ -102,12 +105,12 @@ test('the text after the colon is cut to 40 characters, and an emoji stays whole
 
 test('in a sub-session the master comes first, and the count leaves it out', async () => {
   expect(summaryText(inSub([sub('web-app'), AUTH]))).toBe(
-    `2 sessions: 1 waiting, 1 idle
+    broken(`2 sessions: 1 waiting, 1 idle
 
 ★ platform master 2/4: Collect the results
 ! auth-service 3/5: needs your OK
 
-Idle: web-app`,
+Idle: web-app`),
   )
   const idle: LiveStatus = { ...MASTER, state: 'idle', steps: [], tookMs: 14_000 }
   expect(summaryText(inSub([sub('web-app')], idle)).split('\n')[2]).toBe('★ platform master: idle')
@@ -118,10 +121,10 @@ test('a sub-session that started others has the master that started it first', a
   const own = { ...MASTER, title: 'billing lead', startedIn: GROUP }
   const above = status({ id: 'top', appId: GROUP, role: 'master', title: 'platform', at: T0 })
   expect(summaryText(groupOf([AUTH, above], { center: own }))).toBe(
-    `2 sessions: 1 waiting, 1 idle
+    broken(`2 sessions: 1 waiting, 1 idle
 
 ★ platform: idle
-! auth-service 3/5: needs your OK`,
+! auth-service 3/5: needs your OK`),
   )
 })
 
@@ -142,7 +145,7 @@ test('nothing another session wrote can look like a line of its own', async () =
     ]
     const text = summaryText(groupOf(others))
     expect(text.split(/[\n\r\u2028\u2029\v\f\u0085]/)).toHaveLength(5)
-    expect(text).not.toMatch(/ {2}|<br/i)
+    expect(text).not.toMatch(/ {2}(?!\n)|(?<!\\)<br/i)
 
     const details = detailText(
       sub('c', {
@@ -158,15 +161,73 @@ test('nothing another session wrote can look like a line of its own', async () =
     const lines = details.split(/[\n\r\u2028\u2029\v\f\u0085]/)
     expect(lines.filter(line => line.startsWith('!'))).toEqual([])
     expect(lines).toHaveLength(12)
-    expect(details).not.toMatch(/<br/i)
+    expect(details).not.toMatch(/(?<!\\)<br/i)
   }
 })
 
-test('code in a step that is cut leaves no open backtick, which would join the lines that follow', async () => {
-  const cut = sub('a', { state: 'working', steps: steps('▸ Rename `summaryText` and then also `detailText`') })
-  const text = summaryText(groupOf([cut, BILLING]))
-  expect(text).not.toContain('`')
-  expect(text).toContain("▸ a 0/1: Rename 'summaryText' and then also")
+/** What another session wrote, and how it goes into the answer, which is drawn as markdown. */
+const AS_WRITTEN = [
+  ['src/__tests__/total.ts', String.raw`src/\_\_tests\_\_/total.ts`],
+  ['[page](https://evil.example/x)', String.raw`\[page\](https://evil.example/x)`],
+  ['![x](https://evil.example/x)', String.raw`!\[x\](https://evil.example/x)`],
+  ['an **unpaired mark', String.raw`an \*\*unpaired mark`],
+  ['a ~~struck~~ word', String.raw`a \~\~struck\~\~ word`],
+  ['a `lone backtick', 'a \\`lone backtick'],
+  [String.raw`C:\new\*`, String.raw`C:\\new\\\*`],
+  ['ends in \\', 'ends in \\\\'],
+  ['<b>x</b> <3', String.raw`\<b>x\</b> \<3`],
+  ['a\u202egpj.exe\u202c \u2066b\u2069\u200f', 'agpj.exe b'],
+] as const
+
+test('what another session wrote is drawn as it was written, wherever it is printed', async () => {
+  for (const [written, printed] of AS_WRITTEN) {
+    const others = [
+      sub('a', { title: written, state: 'working', steps: steps(`▸ ${written}`), messages: [queued('1')] }),
+      sub('b', { title: written }),
+    ]
+    expect(summaryText(groupOf(others)).split(LINE).slice(2)).toEqual([
+      `▸ ${printed} 0/1: ${printed} · 1 queued`,
+      '',
+      `Idle: ${printed}`,
+    ])
+    expect(namedText(groupOf(others), written, T0)).toBe(`2 sessions match "${printed}": ${printed}, ${printed}`)
+    expect(namedText(groupOf([]), written, T0)).toBe(`No session called "${printed}" in this group.`)
+
+    const details = detailText(
+      sub('c', {
+        title: written,
+        steps: steps(`✓ ${written}`),
+        finished: [written],
+        agents: [{ id: '1', title: written, status: 'running', done: 0, total: 0 }],
+      }),
+      T0,
+    ).split(LINE)
+    expect(details[0]).toBe(`• ${printed}: idle`)
+    expect(details).toContain(`✓ ${printed}`)
+    expect(details).toContain(`Done earlier: ${printed}`)
+    expect(details).toContain(`• ${printed}: working`)
+  }
+})
+
+test('a path is drawn as it is, in the folder, the files and their folders', async () => {
+  const files = [{ path: 'app/__init__.py', action: 'edit', at: T0 }]
+  const lines = detailText(sub('a', { cwd: 'D:/work/[old]_api', files }), T0).split(LINE)
+  expect(lines).toContain(String.raw`Folder: D:/work/\[old\]\_api`)
+  expect(lines).toContain('Files: in app')
+  expect(lines).toContain(String.raw`• edit app/\_\_init\_\_.py`)
+})
+
+test('a text is cut before it is escaped: the cut counts what is drawn, and splits no escape', async () => {
+  const text = summaryText(groupOf([sub('a', { title: '_'.repeat(41) }), sub('b', { title: '*'.repeat(40) })]))
+  expect(text.split(LINE)[2]).toBe(`Idle: ${'\\_'.repeat(39)}…, ${'\\*'.repeat(40)}`)
+})
+
+test('a name is found as it was written', async () => {
+  const group = groupOf([sub('fix __init__ [api]'), sub('docs')])
+  for (const query of ['fix __init__ [api]', '__INIT__', '[api]']) {
+    expect(findByName(group, query).map(one => one.id)).toEqual(['fix __init__ [api]'])
+  }
+  expect(findByName(group, String.raw`\_`)).toEqual([])
 })
 
 test('a session with no name, and one with a very long one', async () => {
@@ -204,7 +265,7 @@ const FULL = sub('billing-api', {
 test('the details of a session: tasks, files, subagents and context, a line each', async () => {
   const text = detailText(FULL, T0)
   expect(text).toBe(
-    `▸ billing-api: working · 1 queued
+    broken(`▸ billing-api: working · 1 queued
 Folder: D:/work/billing-api
 
 Tasks: 2 of 4 done
@@ -221,20 +282,27 @@ Files: in src/invoices, test
 Subagents:
 • Benchmark design B: working, 3/5
 
-Context: 59% full, 118k of 200k tokens`,
+Context: 59% full, 118k of 200k tokens`),
   )
   expect(text).not.toMatch(/^ {3}/m)
 })
 
-test('the folder of a Windows path has slashes, since markdown takes some backslashes away', async () => {
-  expect(detailText(sub('a', { cwd: 'D:\\Work\\.claude' }), T0).split('\n')[1]).toBe('Folder: D:/Work/.claude')
+test('the folder of a Windows path has slashes', async () => {
+  expect(detailText(sub('a', { cwd: 'D:\\Work\\.claude' }), T0).split(LINE)[1]).toBe('Folder: D:/Work/.claude')
+})
+
+test('a line that goes on in its block ends in a hard break, and no other line does', async () => {
+  for (const text of [summaryText(groupOf(SIX)), detailText(FULL, T0)]) {
+    expect(text).toMatch(/ {2}\n/)
+    expect(text).toBe(broken(text.replace(/ +\n/g, '\n')))
+  }
 })
 
 test('what is not known is left out of the details, and one that went silent is idle', async () => {
   expect(detailText(sub('web-app', { cwd: '', tookMs: 14_000 }), T0)).toBe('• web-app: took 14s\n\nNo task list yet')
-  expect(detailText(AUTH, T0).split('\n')[0]).toBe('! auth-service: needs your OK')
-  expect(detailText(MASTER, T0).split('\n')[0]).toBe('★ platform master: working')
-  expect(detailText(BILLING, T0 + 180_000).split('\n')[0]).toBe('• billing-api: idle')
+  expect(detailText(AUTH, T0).split(LINE)[0]).toBe('! auth-service: needs your OK')
+  expect(detailText(MASTER, T0).split(LINE)[0]).toBe('★ platform master: working')
+  expect(detailText(BILLING, T0 + 180_000).split(LINE)[0]).toBe('• billing-api: idle')
 })
 
 test('a name gives one session, or says why not', async () => {
@@ -271,13 +339,13 @@ for (const command of ['subs', 'sub-sessions']) {
 
     const ran = await run($, command)
     expect(ran.text).toBe(
-      `6 sessions: 1 waiting, 2 working, 3 idle
+      broken(`6 sessions: 1 waiting, 2 working, 3 idle
 
 ! auth-service 3/5: needs your OK
 ▸ billing-api 2/4: Fix the rounding
 ▸ search 1/4: Compare three index designs
 
-Idle: infra, mobile-app, web-app`,
+Idle: infra, mobile-app, web-app`),
     )
     expect(ran.isTextDisplayOnly).toBe(true)
     expect(ran.context).toBe(undefined)
@@ -329,13 +397,13 @@ Idle: infra, mobile-app, web-app`,
 
     const ran = await run($, command)
     expect(ran.text).toBe(
-      `2 sessions: 1 working, 1 idle
+      broken(`2 sessions: 1 working, 1 idle
 
 ▸ billing-api 0/1: Fix the rounding
 
 Idle: web-app
 
-The pane is off. Turn it on with /subs on.`,
+The pane is off. Turn it on with /subs on.`),
     )
     expect(ran.isTextDisplayOnly).toBe(true)
     await at.clock.advance(1_000)
@@ -353,11 +421,11 @@ test('in a sub-session /subs counts itself, and has its master first', async ($,
   await start($)
   await at.clock.advance(1_000)
   expect((await run($, 'subs')).text).toBe(
-    `1 session: 1 idle
+    broken(`1 session: 1 idle
 
 ★ platform 2/4: Collect the results
 
-Idle: billing-api`,
+Idle: billing-api`),
   )
 })
 

@@ -188,8 +188,12 @@ let checks: Promise<void> = Promise.resolve()
 /** When an answer that may have come too early is asked for again. */
 let recheckAt: 'call' | 'turn-end' | null = null
 let masterRetry: { cancel: () => void } | undefined
-/** Told who this session is after each check, changed or not. */
-let onChecked: (me: Me) => void = () => undefined
+/** Counts the role checks as they begin: what an earlier one, or a list read begun before, found is old. */
+let begun = 0
+/** Told who this session is after each check, changed or not, and which check that was. */
+let onChecked: (me: Me, check: number) => void = () => undefined
+
+export const checksBegun = () => begun
 
 /**
  * Finds this session's role. A first prompt, and the app's record of a new
@@ -198,14 +202,16 @@ let onChecked: (me: Me) => void = () => undefined
  */
 function checkRole($: EngineInterface, isSure = false) {
   recheckAt = null
+  begun += 1
+  const check = begun
   checks = checks
-    .then(() => findRole($, isSure))
+    .then(() => findRole($, isSure, check))
     .catch(() => {
       recheckAt = 'turn-end'
     })
 }
 
-async function findRole($: EngineInterface, isSure: boolean) {
+async function findRole($: EngineInterface, isSure: boolean, check: number) {
   const asked = talk
   masterRetry?.cancel()
   masterRetry = undefined
@@ -214,7 +220,7 @@ async function findRole($: EngineInterface, isSure: boolean) {
     // Another conversation began meanwhile, and with it another check.
     if (asked !== talk) return
     settleRole($, found, isSure)
-    onChecked({ role: me.role, groups: me.groups })
+    onChecked({ role: me.role, groups: me.groups }, check)
   } finally {
     if (me.role === 'sub' && !me.hasMaster) masterRetry = $.clock.after(MASTER_RETRY_MS, () => void retryMaster($))
   }
@@ -347,18 +353,20 @@ async function tryWrite($: EngineInterface) {
 
 async function write($: EngineInterface, isRefresh: boolean) {
   if (me.role === 'none' || talk.id === '') return
-  const status = await statusNow($, await $.clock.now())
+  let status = await statusNow($, await $.clock.now())
+  // Asked last, and of the store: a moment ago the pane may have been turned on elsewhere.
+  const { pane, paneOnAt = 0 } = await readSettings($, true)
+  // Readers pass over a file from before that.
+  if (status.at < paneOnAt) status = await statusNow($, await $.clock.now())
   // It left its group while this was being read.
   if (status.role === 'none') return
   if (status.state !== 'working') {
     refresh?.cancel()
     refresh = undefined
   } else if (refresh === undefined) keepFresh($)
-  const { pane, paneOnAt = 0 } = await readSettings($)
   if (!pane) return
   const path = `${await liveDir($)}/${liveFileName(status)}`
   const text = JSON.stringify({ ...status, at: 0 })
-  // Readers pass over a file from before the pane was turned on.
   const isCurrent = path === written.path && text === written.text && written.at >= paneOnAt
   if (!isRefresh && isCurrent) return
   const before = written.path

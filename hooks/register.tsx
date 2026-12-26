@@ -32,7 +32,7 @@ import {
   type Folders,
 } from './guard'
 import { drawnViews, followDiagram, forgetDetails, hookPane, isDiagramFollowed, leaveDiagram } from './pane'
-import { hookPublisher, publishAgain, roleChanged, startPublishing } from './publish'
+import { checksBegun, hookPublisher, publishAgain, roleChanged, startPublishing } from './publish'
 import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
 import { readSettings, saveSetting } from './settings'
 import { namedText, summaryText } from './summary'
@@ -70,17 +70,18 @@ const titleFor = (role: Role) =>
 
 let refreshing: Promise<void> | undefined
 let refreshedAt = -Infinity
-/** Counts the role checks as they begin: what an earlier one, or a list read begun before, found is old. */
-let roleChecks = 0
-/** `me` as written last. Within one event `read` keeps answering with what stood at first. */
+/** `me` as decided last. Within one event `read` keeps answering with what stood at first. */
 let lastMe: Me | undefined
+
+const whoIsThis = async ($: EngineInterface): Promise<Me> => lastMe ?? (await read($, me))
 
 /** Writes who this session is, and answers whether its role changed. */
 async function writeMe($: EngineInterface, now: Me): Promise<boolean> {
-  const before = [await read($, me)]
-  if (lastMe !== undefined) before.push(lastMe)
+  const decided = lastMe
   lastMe = now
-  if (before.some(was => !same(was, now))) await update($, me, () => now)
+  const before = [await read($, me), ...(decided === undefined ? [] : [decided])]
+  // What was decided meanwhile stands, whichever write lands last.
+  if (before.some(was => !same(was, now))) await update($, me, () => lastMe ?? now)
 
   return before.some(was => was.role !== now.role)
 }
@@ -99,22 +100,22 @@ function refresh($: EngineInterface): Promise<void> {
 async function readList($: EngineInterface) {
   const now = await $.clock.now()
   refreshedAt = now
-  const checksBefore = roleChecks
+  const checksBefore = checksBegun()
+  // A role check that began meanwhile knows better, however far this is.
+  const isOvertaken = () => checksBegun() !== checksBefore
   const found = await readSessions($, now)
-  const was = lastMe ?? (await read($, me))
-  // A role check that began meanwhile knows better. Right after a /clear the
-  // disk does not know this conversation yet, so it names no group: only the
-  // role check takes a session out of one.
-  const isNewest = roleChecks === checksBefore
-  // Read again at the next look.
-  if (!isNewest) refreshedAt = -Infinity
-  if (isNewest && (found.me.role !== 'none' || was.role === 'none')) {
+  const was = await whoIsThis($)
+  // Right after a /clear the disk does not know this conversation yet, so it
+  // names no group: only the role check takes a session out of one.
+  if (!isOvertaken() && (found.me.role !== 'none' || was.role === 'none')) {
     if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
-    await writeMe($, found.me)
+    if (!isOvertaken()) await writeMe($, found.me)
   }
   const nextAgents = await readAgents($, now)
   if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
-  if (roleChecks === checksBefore) await openOnce($, found.me.role)
+  // Read again at the next look.
+  if (isOvertaken()) refreshedAt = -Infinity
+  else await openOnce($, found.me.role, isOvertaken)
 }
 
 let list: { stop: () => void } | undefined
@@ -184,25 +185,21 @@ function openPane($: EngineInterface, role: Role) {
 
 const isToOpen = (role: Role) => role !== 'none' && openedFor !== role
 
-/** The pane opens by itself in a master and in a sub-session, once each, unless it is off. */
-async function openOnce($: EngineInterface, role: Role) {
-  if ((await isPaneOn($)) && isToOpen(role)) openPane($, role)
+/** The pane opens by itself in a master and in a sub-session, once each, unless it is off or the role is old. */
+async function openOnce($: EngineInterface, role: Role, isOvertaken: () => boolean) {
+  if ((await isPaneOn($)) && !isOvertaken() && isToOpen(role)) openPane($, role)
 }
 
 /** After each check of this session's role: the pane, and the note to the model, go by it. */
-async function roleChecked($: EngineInterface, now: Me) {
-  roleChecks += 1
-  const check = roleChecks
-  // It opens with its list read.
-  if (isToOpen(now.role) && (await isPaneOn($))) await refresh($).catch(() => undefined)
-  // Another check began meanwhile, which knows better.
-  if (check !== roleChecks) return
+async function roleChecked($: EngineInterface, now: Me, check: number) {
   if (await writeMe($, now)) {
     // A pane that is shown reads its list again at its next look.
     refreshedAt = -Infinity
     await chooseFollowers($)
   }
-  if (check === roleChecks) await openOnce($, now.role)
+  // It opens with its list read.
+  if (isToOpen(now.role) && (await isPaneOn($))) await refresh($).catch(() => undefined)
+  await openOnce($, now.role, () => checksBegun() !== check)
 }
 
 // ---------- /subs ----------
@@ -210,7 +207,7 @@ async function roleChecked($: EngineInterface, now: Me) {
 /** The person asks for the pane: it opens with its list read, unless it was turned off meanwhile. */
 async function showPane($: EngineInterface) {
   await refresh($).catch(() => undefined)
-  const { role } = await read($, me)
+  const { role } = await whoIsThis($)
   if (await isPaneOn($)) openPane($, role)
 }
 
@@ -358,7 +355,7 @@ export const register: Register = on => {
         immediate: true,
       })
     }
-    startPublishing($, now => void roleChecked($, now).catch(() => undefined))
+    startPublishing($, (now, check) => void roleChecked($, now, check).catch(() => undefined))
     // After a reload, a pane that stayed open.
     followPane($)
 

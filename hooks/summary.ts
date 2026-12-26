@@ -17,17 +17,23 @@ const MASTER_MARK = '★'
 /** What needs the person first. */
 const ORDER = ['waiting', 'working', 'idle'] as const
 
-/**
- * Text from another session, on one line. The answer is drawn as markdown: a
- * tag in it would vanish or break the line, and a lone backtick would join the
- * lines up to the next one.
- */
+/** Text from another session, on one line. A bidirectional control would turn the rest of it around. */
 const flat = (text: string) =>
   text
-    .replace(/<(?=[a-z/!?])/gi, '‹')
-    .replace(/`/g, "'")
+    .replace(/\p{Bidi_Control}/gu, '')
     .replace(/[\s\p{Cc}]+/gu, ' ')
     .trim()
+
+/**
+ * The answer is drawn as markdown: this makes another session's text show as it
+ * was written. It goes over the text once it is cut, so that no escape is split.
+ */
+const escaped = (text: string) => text.replace(/[\\`*_~[\]<]/g, '\\$&')
+
+const shown = (text: string, max: number) => escaped(shorten(flat(text), max))
+
+/** Two spaces keep a line break that markdown would otherwise take for a space. */
+const block = (lines: string[]) => lines.join('  \n')
 
 const nameOf = (status: LiveStatus) => flat(status.title) || 'Untitled'
 const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1)
@@ -48,13 +54,13 @@ function lineOf(mark: string, status: LiveStatus): string {
   const { done, total } = progressOf(status.steps, status.state === 'idle')
   const steps = total > 0 ? ` ${done}/${total}` : ''
 
-  return `${mark} ${shorten(nameOf(status), MAX_TEXT)}${steps}: ${shorten(doing(status), MAX_TEXT)}${queuedPart(status)}`
+  return `${mark} ${shown(nameOf(status), MAX_TEXT)}${steps}: ${shown(doing(status), MAX_TEXT)}${queuedPart(status)}`
 }
 
 function idleName(status: LiveStatus): string {
   const queued = queuedIn(status)
 
-  return `${shorten(nameOf(status), MAX_TEXT)}${queued > 0 ? ` (${queuedLabel(queued)})` : ''}`
+  return `${shown(nameOf(status), MAX_TEXT)}${queued > 0 ? ` (${queuedLabel(queued)})` : ''}`
 }
 
 /** The master above this session, if it has one: a sub-session that started others stands in the middle itself. */
@@ -84,7 +90,7 @@ export function summaryText(group: Group): string {
 
   return [
     others.length === 0 ? nobody : total,
-    ...(busy.length > 0 ? [busy.join('\n')] : []),
+    ...(busy.length > 0 ? [block(busy)] : []),
     ...(idle.length > 0 ? [`Idle: ${idle.join(', ')}`] : []),
   ].join('\n\n')
 }
@@ -97,33 +103,34 @@ export function detailText(status: LiveStatus, now: number): string {
   const { done, total } = progressOf(current.steps, isOver)
   // The state's text would say the queue alone.
   const said = why === null && queuedIn(current) > 0 ? state : lowerFirst(stateText(current))
-  const line = (text: string) => shorten(flat(text), MAX_LINE)
+  const line = (text: string) => shown(text, MAX_LINE)
+  const whole = (text: string) => escaped(flat(text))
 
   const sections = [
     [
       `${role === 'master' ? MASTER_MARK : MARK[state]} ${line(nameOf(current))}: ${said}${queuedPart(current)}`,
-      ...(cwd === '' ? [] : [`Folder: ${flat(fitPath(cwd.replace(/\\/g, '/'), MAX_PATH))}`]),
+      ...(cwd === '' ? [] : [`Folder: ${whole(fitPath(cwd.replace(/\\/g, '/'), MAX_PATH))}`]),
     ],
     [
       total > 0 ? `Tasks: ${done} of ${total} done` : 'No task list yet',
       ...stepsOf(current.steps, isOver).map(step => `${STEP_MARK[step.status]} ${line(step.content)}`),
-      ...(finished.length > 0 ? [flat(earlierText(finished))] : []),
+      ...(finished.length > 0 ? [whole(earlierText(finished))] : []),
     ],
     files.length === 0
       ? []
       : [
-          `Files: in ${flat(foldersOf(files, cwd).join(', '))}`,
-          ...files.map(one => `• ${flat(`${one.action} ${fitPath(one.path, MAX_PATH)}`)}`),
+          `Files: in ${whole(foldersOf(files, cwd).join(', '))}`,
+          ...files.map(one => `• ${whole(`${one.action} ${fitPath(one.path, MAX_PATH)}`)}`),
         ],
     agents.length === 0
       ? []
-      : ['Subagents:', ...agents.map(one => `• ${line(one.title)}: ${flat(lowerFirst(agentText(one)))}`)],
+      : ['Subagents:', ...agents.map(one => `• ${line(one.title)}: ${whole(lowerFirst(agentText(one)))}`)],
     context === null ? [] : [`Context: ${contextText(context)}`],
   ]
 
   return sections
     .filter(lines => lines.length > 0)
-    .map(lines => lines.join('\n'))
+    .map(block)
     .join('\n\n')
 }
 
@@ -141,9 +148,9 @@ export function findByName({ center, others }: Group, query: string): LiveStatus
 export function namedText(group: Group, query: string, now: number): string {
   const found = findByName(group, query)
   const [only] = found
-  const asked = shorten(flat(query), MAX_LINE)
+  const asked = shown(query, MAX_LINE)
   if (only === undefined) return `No session called "${asked}" in this group.`
   if (found.length === 1) return detailText(only, now)
 
-  return `${found.length} sessions match "${asked}": ${found.map(one => shorten(nameOf(one), MAX_LINE)).join(', ')}`
+  return `${found.length} sessions match "${asked}": ${found.map(one => shown(nameOf(one), MAX_LINE)).join(', ')}`
 }

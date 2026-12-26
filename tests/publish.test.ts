@@ -358,6 +358,45 @@ test('what happens just after the pane was turned on elsewhere is not lost', asy
   expect(at.last()).toMatchObject({ state: 'waiting', why: 'approval' })
 })
 
+test('the pane turned off and on again within seconds does not hide a session that waits', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await state($, 'waiting', 'permission prompt')
+  await at.clock.advance(1_000)
+  const before = at.writes.length
+  await at.clock.advance(1_000)
+  const paneOnAt = at.clock.now()
+  at.store.paneOnAt = paneOnAt
+  await at.clock.advance(1_000)
+  await state($, 'waiting', 'permission prompt')
+  await at.clock.advance(1_000)
+  expect(at.writes).toHaveLength(before + 1)
+  expect(at.last()).toMatchObject({ why: 'approval' })
+  expect(at.last().at).toBeGreaterThanOrEqual(paneOnAt)
+})
+
+for (const pane of [true, false]) {
+  test(`a status put together while the pane is turned on counts, with the pane ${pane ? 'on' : 'off'} before`, async ($, on) => {
+    const at = world(on, { files: SUB })
+    await open($, at)
+    await at.clock.advance(10_000)
+    at.store.pane = pane
+    await at.clock.advance(10_000)
+    let paneOnAt = 0
+    at.whenAgentsAsked = async () => {
+      if (paneOnAt > 0) return
+      paneOnAt = at.clock.now() + 5
+      await at.clock.sleep(5)
+      Object.assign(at.store, { pane: true, paneOnAt })
+    }
+    await state($, 'waiting', 'permission prompt')
+    await at.clock.advance(20_000)
+    expect(paneOnAt).toBeGreaterThan(0)
+    expect(at.last()).toMatchObject({ why: 'approval' })
+    expect(at.last().at).toBeGreaterThanOrEqual(paneOnAt)
+  })
+}
+
 test('a working session writes again after a minute without events; a resting one does not', async ($, on) => {
   const at = world(on, { files: SUB })
   await open($, at)

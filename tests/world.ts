@@ -142,6 +142,8 @@ export function world(on: On, options: { pane?: boolean; files?: Record<string, 
     /** How often the plugin asked for them. */
     paneChecks: 0,
     agents: [] as unknown[],
+    /** Runs before the subagents are answered, which a write asks for while it puts its status together. */
+    whenAgentsAsked: async () => undefined as void,
     toolResult: { result: 'ok' } as Record<string, unknown>,
     last: () => JSON.parse(at.writes[at.writes.length - 1]?.text ?? 'null') as LiveStatus,
   }
@@ -161,7 +163,10 @@ export function world(on: On, options: { pane?: boolean; files?: Record<string, 
   on('session.info', () => ({
     value: { transcriptPath: `${PROJECT}/${at.session.id}.jsonl`, state: at.session.state },
   }))
-  on('agent.list', () => ({ value: at.agents as never }))
+  on('agent.list', async () => {
+    await at.whenAgentsAsked()
+    return { value: at.agents as never }
+  })
   on('command.register', () => ({ value: undefined }) as never)
   on('ui.open', (_, e) => {
     at.opens += 1

@@ -21,11 +21,12 @@ let saves = 0
 /** Anything but a boolean counts as unset, which is on. */
 const flag = (value: unknown) => (typeof value === 'boolean' ? value : true)
 
-export async function readSettings($: EngineInterface): Promise<Settings> {
+/** `isFresh` asks the store whatever was read before. */
+export async function readSettings($: EngineInterface, isFresh = false): Promise<Settings> {
   const now = await $.clock.now()
-  // Off is asked for again each time: hardly anything asks then, and what a session
-  // does just after the pane was turned on elsewhere has to be published.
-  if (last.pane && readAt !== undefined && now >= readAt && now - readAt < FRESH_MS) return last
+  // Off is asked for again each time: hardly anything asks then, and /subs has to
+  // know at once that the pane was turned on elsewhere.
+  if (!isFresh && last.pane && readAt !== undefined && now >= readAt && now - readAt < FRESH_MS) return last
   const savesBefore = saves
   try {
     const motion = await $.store.get('motion')

@@ -331,13 +331,85 @@ for (const isCheckSlow of [false, true]) {
     await at.clock.advance(100_000)
 
     expect(await notesOf($)).toEqual([])
-    if (!isCheckSlow) expect(at.panes).toEqual([])
+    expect(at.opens).toBe(0)
     const ui = await mountTerminal($)
     expect(await ui.find({ type: 'Text', text: /^Active in the last 30 minutes/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBe(undefined)
     await ui.unmount()
   })
 }
+
+test('off while a list read writes what it found is not undone by that', async ($, on) => {
+  let isHeld = false
+  on('state.get', async (_, e, next) => {
+    if (isHeld && e.key === 'sessions') {
+      isHeld = false
+      await at.clock.sleep(5_000)
+    }
+    return next(e)
+  })
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('command.run', () => ({ text: '' }))
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
+  await start($)
+  await at.clock.advance(1_000)
+  await setMaster($, '')
+  await at.clock.advance(1_000)
+  isHeld = true
+  const asked = $.command.run({ command: 'subs', args: '' } as Parameters<typeof $.command.run>[0])
+  await at.clock.advance(1_000)
+  expect(isHeld).toBe(false)
+  await setMaster($, 'off')
+  await at.clock.advance(120_000)
+  await asked
+  const ui = await mountTerminal($)
+  expect(await ui.find({ type: 'Text', text: /^Active in the last 30 minutes/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a role from before off, still being written, is not stored after it', async ($, on) => {
+  let isHeld = false
+  on('state.get', async (_, e, next) => {
+    if (isHeld && e.key === 'me') {
+      isHeld = false
+      await at.clock.sleep(5_000)
+    }
+    return next(e)
+  })
+  const stored: string[] = []
+  on('state.set', (_, e, next) => {
+    if (e.key === 'me') stored.push(JSON.stringify(e.value))
+    return next(e)
+  })
+  on('command.run', () => ({ text: '' }))
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
+  await start($)
+  await at.clock.advance(1_000)
+  isHeld = true
+  await setMaster($, '')
+  await at.clock.advance(1_000)
+  expect(isHeld).toBe(false)
+  await setMaster($, 'off')
+  await at.clock.advance(10_000)
+  expect(stored.filter(one => one.includes('"role":"master"'))).toEqual([])
+})
+
+test('/subs titles the pane by the role its own list read found', async ($, on) => {
+  // Within one event a read answers with what stood at first.
+  let isOld = false
+  on('state.get', (_, e, next) =>
+    isOld && e.key === 'me' ? { value: { value: { shape: 'me-1', value: { role: 'none', groups: [] } }, version: 0 } } : next(e),
+  )
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
+  await start($)
+  await at.clock.advance(1_000)
+  at.put(REGISTRY, 'conversation-1\t2026-12-05\n')
+  isOld = true
+  await $.command.run({ command: 'subs', args: '' } as Parameters<typeof $.command.run>[0])
+  isOld = false
+  await at.clock.settle()
+  expect(at.panes).toMatchObject([{ title: 'Sub-sessions' }])
+})
 
 test('off takes the role back though its event still reads the role from before', async ($, on) => {
   // As the types allow: within one event a read answers with what stood at first.
