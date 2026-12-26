@@ -435,18 +435,19 @@ async function groupMembers($: EngineInterface, around: Around, known: readonly 
 }
 
 /** What a session is in its group: enough to tell who else is in it. */
-export type Self = Me & { startedTitles: string[]; title: string; appId: string }
+export type Self = Me & { startedIn: string | null; startedTitles: string[]; title: string; appId: string }
 
 async function selfOf($: EngineInterface, around: Around, groups: Set<string>): Promise<Self> {
-  const { role, ownId, own, ownScan, app } = around
+  const { role, ownId, own, ownGroup, ownScan, app } = around
   const { appId = '', title = '' } = app.nameOf.get(ownId) ?? {}
-  if (role === 'none') return { role, groups: [], startedTitles: [], title, appId }
+  if (role === 'none') return { role, groups: [], startedIn: null, startedTitles: [], title, appId }
   // The app names a group after the session that starts it.
   if (role === 'master' && appId !== '') groups.add(appId)
 
   return {
     role,
     groups: [...groups],
+    startedIn: ownGroup,
     startedTitles: [...(ownScan?.titles ?? [])],
     title: title || (own && (await tailOf($, own)).title) || '',
     appId,
@@ -518,8 +519,11 @@ export async function readSessions($: EngineInterface, now: number) {
   return { views, me: { role, groups: [...groups] } satisfies Me }
 }
 
-/** A session of the group with no status file: what its transcript shows, and when that last changed. */
-export type Unpublished = { view: WorkView; appId: string; activeAt: number }
+/**
+ * A session of the group with no status file: what its transcript shows, the
+ * group its brief names, and when it last changed.
+ */
+export type Unpublished = { view: WorkView; appId: string; startedIn: string | null; activeAt: number }
 
 /**
  * This session, and those of its group that are not among `published`, the
@@ -553,12 +557,12 @@ export async function readUnpublished(
   }
   const views = await viewsOf($, around, members, now)
   if (own && !mine) views.push(...(await viewsOf($, around, [{ file: own, role }], now)))
-
-  return {
-    self: await selfOf($, joined, groups),
-    app,
-    sessions: views.map(({ view, file }) => ({ view, appId: appIdOf(file.id), activeAt: file.mtime })),
+  const sessions: Unpublished[] = []
+  for (const { view, file } of views) {
+    sessions.push({ view, appId: appIdOf(file.id), startedIn: await around.groupOf(file), activeAt: file.mtime })
   }
+
+  return { self: await selfOf($, joined, groups), app, sessions }
 }
 
 function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {

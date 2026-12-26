@@ -94,6 +94,7 @@ const isStatus = shaped({
   appId: isText,
   role: oneOf('master', 'sub', 'none'),
   groups: listOf(isText),
+  startedIn: value => value === undefined || value === null || isText(value),
   startedTitles: listOf(isText),
   title: isText,
   cwd: isText,
@@ -142,9 +143,9 @@ export function inGroup(
 /**
  * The record of a session that publishes none, from what its transcript
  * shows. The group and the time are not in a view: `groups` is empty and
- * `at` is 0, for the caller to fill.
+ * `at` is 0, for the caller to fill. `startedIn` is what its brief says.
  */
-export function fromTranscript(view: WorkView, appId: string): LiveStatus {
+export function fromTranscript(view: WorkView, appId: string, startedIn?: string | null): LiveStatus {
   const seen = stateOf(view)
 
   return {
@@ -153,6 +154,7 @@ export function fromTranscript(view: WorkView, appId: string): LiveStatus {
     appId,
     role: view.role,
     groups: [],
+    startedIn,
     startedTitles: [],
     title: view.title,
     cwd: view.cwd,

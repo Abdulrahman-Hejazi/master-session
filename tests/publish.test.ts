@@ -553,6 +553,37 @@ test('starting a sub-session makes this session a master, with the title it gave
   expect(at.last()).toMatchObject({ role: 'master', startedTitles: ['billing-api'], groups: [APP] })
 })
 
+test('a session writes which group it was started into, also once it starts others and after a /clear', async ($, on) => {
+  const own = `${PROJECT}/conversation-1.jsonl`
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await endTurn($)
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ role: 'sub', startedIn: GROUP })
+
+  at.put(own, BRIEF + starts(APP))
+  await call($, 'mcp__ccd_session__start_session', { title: 'billing-api', prompt: 'Go' })
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ role: 'master', startedIn: GROUP })
+
+  // Registered in a new conversation, which the app does not list yet.
+  at.session.id = 'conversation-2'
+  at.put(REGISTRY, 'conversation-2\n')
+  at.put(`${PROJECT}/conversation-2.jsonl`, prompt('Next'))
+  await $.classic.SessionStart({ source: 'clear' })
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ id: 'conversation-2', appId: APP, role: 'master', startedIn: GROUP })
+})
+
+test('a session nobody started says so', async ($, on) => {
+  const at = world(on, { files: { [MASTER_FILE]: starts(GROUP), [`${RECORDS}/${GROUP}.json`]: record(['master-conversation'], 'platform') } })
+  at.session.id = 'master-conversation'
+  await open($, at)
+  await endTurn($)
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ role: 'master', startedIn: null })
+})
+
 test('a sub-session looks for its master every 30 s until it has one', async ($, on) => {
   const { [MASTER_FILE]: master = '', ...others } = SUB
   const at = world(on, { files: others })

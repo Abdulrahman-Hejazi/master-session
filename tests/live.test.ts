@@ -147,6 +147,14 @@ test('a status record is read back only when every field has its type', () => {
   for (const over of wrong) expect(parseStatus(JSON.stringify({ ...status(), ...over }))).toBe(null)
 })
 
+test('a record may say which group its session was started into, or leave it out', () => {
+  for (const startedIn of ['local_abc', null]) {
+    expect(parseStatus(JSON.stringify(status({ startedIn })))).toEqual(status({ startedIn }))
+  }
+  expect(parseStatus(JSON.stringify(status()))?.startedIn).toBe(undefined)
+  expect(parseStatus(JSON.stringify({ ...status(), startedIn: 1 }))).toBe(null)
+})
+
 test('a group is a shared folder, or a title the master started', () => {
   const me = (over: Partial<Parameters<typeof inGroup>[0]>) => ({
     role: 'sub' as const,

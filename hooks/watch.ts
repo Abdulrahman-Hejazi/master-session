@@ -90,7 +90,7 @@ type Records = {
 type Reader = {
   files: Map<string, LiveFile>
   records: Records | null
-  /** Messages that set off a dot, and when they were sent. */
+  /** Messages that set off a dot, under each id of their sender, and when they were sent. */
   sent: Map<string, number>
   dots: Dot[]
 }
@@ -123,9 +123,9 @@ async function readRecords($: EngineInterface, now: number, published: LiveStatu
     readAt: now,
     self,
     ...namesIn(app),
-    unpublished: sessions.map(({ view, appId, activeAt }) => ({
+    unpublished: sessions.map(({ view, appId, startedIn, activeAt }) => ({
       // Found through this session's groups, which the transcript's view does not name.
-      status: { ...fromTranscript(view, appId), groups: self.groups, at: now },
+      status: { ...fromTranscript(view, appId, startedIn), groups: self.groups, at: now },
       activeAt,
     })),
   }
@@ -166,15 +166,21 @@ function sessionsOf(reader: Reader): Seen[] {
   return all
 }
 
-/** The master a sub-session answers to: of several, the one active most recently. */
-function masterOf(me: Self, masters: Seen[]): Seen | undefined {
-  const isMine = ({ status }: Seen) => me.groups.includes(status.appId) || status.startedTitles.includes(me.title)
-  // A sub-session that started others is a master as well, but not of its siblings.
-  const isSibling = (one: Seen) =>
-    !isMine(one) && masters.some(other => other !== one && other.status.startedTitles.includes(one.status.title))
-  const newest = [...masters].sort(newestFirst)
+/**
+ * Whether a master stands above the group. One that was itself started does not,
+ * unless it is the one that started this session: a group has its starter's app id.
+ */
+function isAbove(me: Me, { status }: Seen, all: Seen[]): boolean {
+  if (status.role !== 'master') return false
+  const { appId, startedIn, title } = status
+  // Files of an earlier version do not say it: the names of the sessions others started do.
+  const wasStarted =
+    startedIn === undefined
+      ? all.some(other => other.status !== status && other.status.startedTitles.includes(title))
+      : startedIn !== null
+  if (!wasStarted) return true
 
-  return newest.find(one => !isSibling(one)) ?? newest[0]
+  return me.groups.includes(appId) && !me.groups.includes(startedIn ?? '')
 }
 
 /** The group around the session `ownId`, without its dots. */
@@ -184,17 +190,18 @@ function groupOf(reader: Reader, ownId: string, now: number): Omit<Group, 'dots'
   const ownAppId = records?.self.appId ?? ''
   const own = all.find(({ status }) => isSameSession(status, { id: ownId, appId: ownAppId }))
   // Its own file is newer than the records; a transcript's view says less than they do.
-  const me: Self | undefined = own && !records?.unpublished.includes(own) ? own.status : records?.self
+  const me: Omit<Self, 'startedIn'> | undefined = own && !records?.unpublished.includes(own) ? own.status : records?.self
   if (me === undefined || me.role === 'none') return { me: { role: 'none', groups: [] }, center: null, others: [] }
 
   const isListed = ({ status }: Seen) =>
     !records?.archived.has(status.id) && !records?.archived.has(status.appId)
   const around = all.filter(one => one !== own && isListed(one) && inGroup(me, one.status))
   if (own && isListed(own)) around.push(own)
-  const middle = me.role === 'master' ? own : masterOf(me, around.filter(one => one !== own && one.status.role === 'master'))
+  const masters = around.filter(one => one !== own && isAbove(me, one, all)).sort(newestFirst)
+  const middle = me.role === 'master' ? own : masters[0]
 
-  // This session and the masters stay however long they are quiet.
-  const isKept = (one: Seen) => one === own || one.status.role === 'master'
+  // This session and the masters above it stay however long they are quiet.
+  const isKept = (one: Seen) => one === own || masters.includes(one)
   const others = around
     .filter(one => one !== middle && (isKept(one) || now - one.activeAt <= QUIET_MS))
     .sort((a, b) => Number(isKept(b)) - Number(isKept(a)) || newestFirst(a, b))
@@ -223,11 +230,14 @@ function addDots(reader: Reader, members: LiveStatus[], now: number): boolean {
   let isAny = false
   for (const from of members) {
     for (const { id, direction, peer, at } of from.messages) {
-      const key = `${keyOf(from)}/${id}`
-      if (direction !== 'sent' || peer === '' || now - at > MESSAGE_FRESH_MS || reader.sent.has(key)) continue
+      if (direction !== 'sent' || peer === '' || now - at > MESSAGE_FRESH_MS) continue
+      // The app id can come late, and a /clear changes the other.
+      const keys = [from.id, from.appId].filter(Boolean).map(one => `${one}/${id}`)
+      const isSeen = keys.some(key => reader.sent.has(key))
       const to = members.find(one => one.appId === peer)
-      if (to === undefined || to === from) continue
-      reader.sent.set(key, at)
+      if (!isSeen && (to === undefined || to === from)) continue
+      for (const key of keys) reader.sent.set(key, at)
+      if (isSeen || to === undefined) continue
       isAny = true
       // One that follows while a dot is on its way travels with it.
       const underway = reader.dots.find(dot => dot.from === from.id && dot.to === to.id)

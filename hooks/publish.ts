@@ -68,7 +68,15 @@ const newConversation = (id: string): Conversation => ({
 
 let talk = newConversation('')
 type Self = Awaited<ReturnType<typeof findMe>>
-const nobody: Self = { role: 'none', groups: [], startedTitles: [], title: '', appId: '', hasMaster: false }
+const nobody: Self = {
+  role: 'none',
+  groups: [],
+  startedIn: null,
+  startedTitles: [],
+  title: '',
+  appId: '',
+  hasMaster: false,
+}
 let me = nobody
 /** What the session was, while a turn runs in a conversation that no event has announced yet. */
 let left: { talk: Conversation; me: Self } | null = null
@@ -222,7 +230,12 @@ function settleRole($: EngineInterface, found: Self, isSure: boolean) {
     if (isEarly || !isSure) return
     leave($)
   }
-  me = { ...found, appId: found.appId || me.appId, title: found.title || me.title }
+  me = {
+    ...found,
+    appId: found.appId || me.appId,
+    title: found.title || me.title,
+    startedIn: found.startedIn ?? me.startedIn,
+  }
   changed($)
 }
 
@@ -291,6 +304,7 @@ async function statusNow($: EngineInterface, now: number): Promise<LiveStatus> {
     appId: me.appId,
     role: me.role,
     groups: me.groups,
+    startedIn: me.startedIn,
     startedTitles: me.startedTitles,
     title: me.title || baseName(cwd) || talk.id.slice(0, 8),
     cwd,
