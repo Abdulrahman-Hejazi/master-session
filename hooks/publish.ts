@@ -256,8 +256,8 @@ export const liveFileName = (status: { appId: string; id: string }) => `${status
 let writes: Promise<void> = Promise.resolve()
 let isWriteDue = false
 let lastWriteAt = -Infinity
-/** What is on disk: its path, and its text but for the time. */
-let written = { path: '', text: '' }
+/** What is on disk: its path, its text but for the time, and that time. */
+let written = { path: '', text: '', at: 0 }
 let isRefreshDue = false
 let refresh: { cancel: () => void } | undefined
 let failures = 0
@@ -291,6 +291,11 @@ function keepFresh($: EngineInterface) {
     isRefreshDue = true
     changed($)
   })
+}
+
+/** Once the pane is on again: no event may come to write on, as in a session that rests. */
+export function publishAgain($: EngineInterface): void {
+  changed($)
 }
 
 async function statusNow($: EngineInterface, now: number): Promise<LiveStatus> {
@@ -349,16 +354,19 @@ async function write($: EngineInterface, isRefresh: boolean) {
     refresh?.cancel()
     refresh = undefined
   } else if (refresh === undefined) keepFresh($)
-  if (!(await readSettings($)).pane) return
+  const { pane, paneOnAt = 0 } = await readSettings($)
+  if (!pane) return
   const path = `${await liveDir($)}/${liveFileName(status)}`
   const text = JSON.stringify({ ...status, at: 0 })
-  if (!isRefresh && path === written.path && text === written.text) return
+  // Readers pass over a file from before the pane was turned on.
+  const isCurrent = path === written.path && text === written.text && written.at >= paneOnAt
+  if (!isRefresh && isCurrent) return
   const before = written.path
   // Until it lands, nothing is known to be on disk: the next try writes again.
-  written = { path: before, text: '' }
+  written = { path: before, text: '', at: 0 }
   if (status.state === 'working') keepFresh($)
   await $.fs.write(path, JSON.stringify(status))
-  written = { path, text }
+  written = { path, text, at: status.at }
   // The app session's id was learned late, or the conversation changed: one file a session.
   if (before !== '' && before !== path) await $.fs.remove(before).catch(() => undefined)
 }
@@ -381,7 +389,7 @@ function leave($: EngineInterface) {
     .then(async () => {
       // Before this load's first write, the file is the one an earlier load left.
       const path = written.path || `${await liveDir($)}/${name}`
-      written = { path: '', text: '' }
+      written = { path: '', text: '', at: 0 }
       await $.fs.remove(path)
     })
     .catch(() => undefined)

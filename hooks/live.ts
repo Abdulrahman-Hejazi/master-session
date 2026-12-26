@@ -48,6 +48,11 @@ function took(ms: number): string {
   return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h`
 }
 
+const received = (status: LiveStatus) => status.messages.filter(one => one.direction === 'received')
+
+/** How many messages wait in its queue. */
+export const queuedIn = (status: LiveStatus) => received(status).filter(one => one.takenAt === undefined).length
+
 /** The words a node shows under its title: the first that applies. */
 export function stateText(status: LiveStatus): string {
   if (status.why === 'approval') return 'Needs your OK'
@@ -57,10 +62,9 @@ export function stateText(status: LiveStatus): string {
     const left = stepsLeft(status.steps)
     return `${left} ${left === 1 ? 'step' : 'steps'} left`
   }
-  const received = status.messages.filter(one => one.direction === 'received')
-  const queued = received.filter(one => one.takenAt === undefined).length
+  const queued = queuedIn(status)
   if (queued > 0) return `${queued} queued`
-  if (status.state === 'working') return received.length > 0 ? 'Processing' : 'Working'
+  if (status.state === 'working') return received(status).length > 0 ? 'Processing' : 'Working'
 
   return status.tookMs === null ? 'Idle' : `Took ${took(status.tookMs)}`
 }

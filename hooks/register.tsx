@@ -18,7 +18,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentWork, Me, Role } from '../types'
+import type { AgentWork, Group, Me, Role } from '../types'
+import { fromTranscript } from './live'
 import { addTouch, applyPlan, touchOf } from './parse'
 import {
   REGISTER_CMD,
@@ -31,10 +32,11 @@ import {
   type Folders,
 } from './guard'
 import { drawnViews, followDiagram, forgetDetails, hookPane, isDiagramFollowed, leaveDiagram } from './pane'
-import { hookPublisher, roleChanged, startPublishing } from './publish'
+import { hookPublisher, publishAgain, roleChanged, startPublishing } from './publish'
 import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
-import { summaryText } from './summary'
-import { PANE, whileShown } from './watch'
+import { readSettings, saveSetting } from './settings'
+import { namedText, summaryText } from './summary'
+import { PANE, readGroup, whileShown } from './watch'
 
 /** The group summary's commands: the short name first, the original kept as an alias. */
 const SUMMARY_COMMANDS = ['subs', 'sub-sessions'] as const
@@ -68,10 +70,24 @@ const titleFor = (role: Role) =>
 
 let refreshing: Promise<void> | undefined
 let refreshedAt = -Infinity
-/** How often a role check changed `me`. Within one event `read` keeps answering with what stood at first. */
-let roleChanges = 0
+/** Counts the role checks as they begin: what an earlier one, or a list read begun before, found is old. */
+let roleChecks = 0
+/** `me` as written last. Within one event `read` keeps answering with what stood at first. */
+let lastMe: Me | undefined
 
-/** Reads what the pane's list and /subs show. Who asks while it is being read waits for that. */
+/** Writes who this session is, and answers whether its role changed. */
+async function writeMe($: EngineInterface, now: Me): Promise<boolean> {
+  const before = [await read($, me)]
+  if (lastMe !== undefined) before.push(lastMe)
+  lastMe = now
+  if (before.some(was => !same(was, now))) await update($, me, () => now)
+
+  return before.some(was => was.role !== now.role)
+}
+
+const isPaneOn = async ($: EngineInterface) => (await readSettings($)).pane
+
+/** Reads what the pane's list shows. Who asks while it is being read waits for that. */
 function refresh($: EngineInterface): Promise<void> {
   refreshing ??= readList($).finally(() => {
     refreshing = undefined
@@ -83,20 +99,22 @@ function refresh($: EngineInterface): Promise<void> {
 async function readList($: EngineInterface) {
   const now = await $.clock.now()
   refreshedAt = now
-  const changesBefore = roleChanges
+  const checksBefore = roleChecks
   const found = await readSessions($, now)
-  const was = await read($, me)
-  // A role check that ended meanwhile knows better. Right after a /clear the
+  const was = lastMe ?? (await read($, me))
+  // A role check that began meanwhile knows better. Right after a /clear the
   // disk does not know this conversation yet, so it names no group: only the
   // role check takes a session out of one.
-  const isNewest = roleChanges === changesBefore
+  const isNewest = roleChecks === checksBefore
+  // Read again at the next look.
+  if (!isNewest) refreshedAt = -Infinity
   if (isNewest && (found.me.role !== 'none' || was.role === 'none')) {
     if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
-    if (!same(was, found.me)) await update($, me, () => found.me)
+    await writeMe($, found.me)
   }
   const nextAgents = await readAgents($, now)
   if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
-  if (isNewest) openOnce($, found.me.role)
+  if (roleChecks === checksBefore) await openOnce($, found.me.role)
 }
 
 let list: { stop: () => void } | undefined
@@ -112,7 +130,7 @@ function followList($: EngineInterface) {
       leaveList()
       forgetDetails($)
     },
-    () => chooseFollowers($),
+    isShown => lookedAt($, isShown),
   )
 }
 
@@ -130,10 +148,24 @@ async function chooseFollowers($: EngineInterface) {
   const views = await drawnViews($)
   if (views === null || (list === undefined && !isDiagramFollowed())) return
   const { isDiagram, isList } = views
-  if (isDiagram) followDiagram($, () => chooseFollowers($))
+  if (isDiagram) followDiagram($, isShown => lookedAt($, isShown))
   else leaveDiagram($)
   if (isList) followList($)
   else leaveList()
+}
+
+/** At each look at an open pane. One that is not shown asks for no setting: it closes once it is shown. */
+async function lookedAt($: EngineInterface, isShown: boolean) {
+  if (isShown && !(await isPaneOn($))) return closePane($)
+  await chooseFollowers($)
+}
+
+/** The pane was turned off. If closing fails its followers stay, and the next look tries again. */
+async function closePane($: EngineInterface) {
+  await $.ui.close({ id: PANE })
+  leaveList()
+  leaveDiagram($)
+  forgetDetails($)
 }
 
 /** All following starts here: the first look finds out whether the pane is open, and which view is drawn. */
@@ -143,6 +175,7 @@ function followPane($: EngineInterface) {
 }
 
 function openPane($: EngineInterface, role: Role) {
+  openedFor = role
   $.ui
     .open({ id: PANE, title: titleFor(role) })
     .then(() => followPane($))
@@ -151,28 +184,75 @@ function openPane($: EngineInterface, role: Role) {
 
 const isToOpen = (role: Role) => role !== 'none' && openedFor !== role
 
-/** The pane opens by itself in a master and in a sub-session, once each. */
-function openOnce($: EngineInterface, role: Role) {
-  if (!isToOpen(role)) return
-  openedFor = role
-  openPane($, role)
+/** The pane opens by itself in a master and in a sub-session, once each, unless it is off. */
+async function openOnce($: EngineInterface, role: Role) {
+  if ((await isPaneOn($)) && isToOpen(role)) openPane($, role)
 }
 
 /** After each check of this session's role: the pane, and the note to the model, go by it. */
 async function roleChecked($: EngineInterface, now: Me) {
+  roleChecks += 1
+  const check = roleChecks
   // It opens with its list read.
-  if (isToOpen(now.role)) await refresh($).catch(() => undefined)
-  const was = await read($, me)
-  if (!same(was, now)) {
-    roleChanges += 1
-    await update($, me, () => now)
-  }
-  if (was.role !== now.role) {
+  if (isToOpen(now.role) && (await isPaneOn($))) await refresh($).catch(() => undefined)
+  // Another check began meanwhile, which knows better.
+  if (check !== roleChecks) return
+  if (await writeMe($, now)) {
     // A pane that is shown reads its list again at its next look.
     refreshedAt = -Infinity
     await chooseFollowers($)
   }
-  openOnce($, now.role)
+  if (check === roleChecks) await openOnce($, now.role)
+}
+
+// ---------- /subs ----------
+
+/** The person asks for the pane: it opens with its list read, unless it was turned off meanwhile. */
+async function showPane($: EngineInterface) {
+  await refresh($).catch(() => undefined)
+  const { role } = await read($, me)
+  if (await isPaneOn($)) openPane($, role)
+}
+
+/** The group as it is now, or outside any group the sessions that the list shows. */
+async function groupToTell($: EngineInterface, useFiles: boolean): Promise<Group> {
+  const now = await $.clock.now()
+  const group = await readGroup($, now, { useFiles })
+  if (group.me.role !== 'none') return group
+  // Read here, not taken from the list: that can be older.
+  const { views } = await readSessions($, now)
+
+  return { ...group, others: views.map(view => ({ ...fromTranscript(view, ''), at: now })) }
+}
+
+/** /subs off and /subs on, for every session. Answers what to tell the person. */
+async function switchPane($: EngineInterface, word: 'on' | 'off'): Promise<string> {
+  try {
+    await saveSetting($, 'pane', word === 'on')
+  } catch {
+    return `The pane could not be turned ${word}: the setting was not saved. Try /subs ${word} again.`
+  }
+  if (word === 'off') {
+    await closePane($).catch(() => undefined)
+    return 'The pane is off in every session. Turn it back on with /subs on.'
+  }
+  publishAgain($)
+  await showPane($)
+
+  return 'The pane is on.'
+}
+
+/** What /subs answers to the words after it. */
+async function answerSubs($: EngineInterface, args: string): Promise<string> {
+  const query = args.trim()
+  const word = query.toLowerCase()
+  if (word === 'on' || word === 'off') return switchPane($, word)
+  const isOn = await isPaneOn($)
+  if (query !== '') return namedText(await groupToTell($, isOn), query, await $.clock.now())
+  if (isOn) await showPane($)
+  const text = summaryText(await groupToTell($, isOn))
+
+  return isOn ? text : `${text}\n\nThe pane is off. Turn it on with /subs on.`
 }
 
 // ---------- the guard: registry and folders ----------
@@ -271,8 +351,9 @@ export const register: Register = on => {
         name,
         description:
           name === 'subs'
-            ? 'Show what your master-session group is working on (also as text, for mobile)'
+            ? 'Show what your master-session group is working on, or one session by name; off and on turn the pane off and on'
             : 'Same as /subs: what your master-session group is working on',
+        argumentHint: '[name | off | on]',
         // Answers while the session is busy too: a check from the phone mid-turn.
         immediate: true,
       })
@@ -286,18 +367,12 @@ export const register: Register = on => {
 
   // /subs (and its longer name /sub-sessions) opens the pane where a surface
   // places one, and always answers the group as text: the mobile app (Remote
-  // Control) draws no panes, but shows this. (/status can't be used: the
+  // Control) draws no panes, but shows this. With a name it tells of that session,
+  // with `off` or `on` it turns the pane off or on. (/status can't be used: the
   // desktop app handles it itself and never passes it to Claude Code.)
   for (const command of SUMMARY_COMMANDS) {
-    on('command.run', { command }, async $ => {
-      await refresh($).catch(() => undefined)
-      const { role } = await read($, me)
-      openPane($, role)
-      const text = summaryText(role, await read($, sessions), await read($, agents))
-
-      // For the person alone: the model's context stays as it was.
-      return { text, isTextDisplayOnly: true }
-    })
+    // For the person alone: the model's context stays as it was.
+    on('command.run', { command }, async ($, e) => ({ text: await answerSubs($, e.args), isTextDisplayOnly: true }))
   }
 
   // The skill's command registers this session as the master and runs the skill;

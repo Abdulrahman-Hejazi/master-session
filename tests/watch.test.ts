@@ -914,3 +914,42 @@ test('a transcript says which group its session was started into', async (_, on)
   const group = await readGroup($, at.clock.now(), { useFiles: false })
   expect([group.center?.startedIn, group.others[0]?.startedIn]).toEqual([null, GROUP])
 })
+
+// ---------- after the pane was off ----------
+
+test('a file from before the pane was turned on does not count, until its session writes again', async (_, on) => {
+  const { $, at } = host(on)
+  at.publish({ id: OWN, appId: MASTER, role: 'master', title: 'platform' })
+  at.publish({ id: 'web', title: 'web-app', state: 'waiting', why: 'approval' })
+  at.list(PEER, ['web'], 'web-app')
+  at.transcript('web', BRIEF + working + ends)
+  await at.clock.advance(1_000)
+  at.store.paneOnAt = at.clock.now()
+  at.publish({ id: OWN, appId: MASTER, role: 'master', title: 'platform' })
+  expect((await everyGroup($, at)).others).toMatchObject([{ title: 'web-app', state: 'idle', why: null }])
+
+  const { groups, first, stop } = await watch($, at)
+  expect(first?.others).toMatchObject([{ title: 'web-app', state: 'idle', why: null }])
+  at.publish({ id: 'web', title: 'web-app', state: 'waiting', why: 'question' })
+  await at.clock.advance(1_000)
+  expect(groups.map(group => group.others[0]?.why)).toEqual(['question'])
+  stop()
+})
+
+test('a pane that stayed open while others were turned off and on drops the old files as well', async (_, on) => {
+  const { $, at } = host(on)
+  masterWithSub(at)
+  at.publish({ id: 'web', title: 'web-app', state: 'waiting', why: 'approval' })
+  at.list(PEER, ['web'], 'web-app')
+  at.transcript('web', BRIEF + working + ends)
+  const { groups, first, stop } = await watch($, at)
+  expect(first?.others[0]?.why).toBe('approval')
+
+  // Off and on again between two reads of the setting.
+  await at.clock.advance(1_000)
+  at.store.paneOnAt = at.clock.now()
+  at.publish({ id: OWN, appId: MASTER, role: 'master', title: 'platform' })
+  await at.clock.advance(5_000)
+  expect(groups.map(group => group.others[0]?.state)).toEqual(['idle'])
+  stop()
+})

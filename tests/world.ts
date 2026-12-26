@@ -109,7 +109,6 @@ export function fakeDisk(clock: MockClock) {
 /** Everything beneath the plugin, in memory: a disk, a clock, a store and one session. */
 export function world(on: On, options: { pane?: boolean; files?: Record<string, string> } = {}) {
   const clock = mock.clock(on, { now: T0 })
-  mock.store(on, options.pane === undefined ? {} : { pane: options.pane })
   mock.env(on, { CLAUDE_CONFIG_DIR: 'C:/cfg', LOCALAPPDATA: 'C:/app' })
   const drive = fakeDisk(clock)
   const { files: disk, put } = drive
@@ -118,6 +117,9 @@ export function world(on: On, options: { pane?: boolean; files?: Record<string, 
     disk,
     put,
     session: { id: 'conversation-1', state: { status: 'idle' } as { status: 'busy' | 'waiting' | 'idle' } },
+    /** The settings, which running sessions share: another one changes them here. */
+    store: (options.pane === undefined ? {} : { pane: options.pane }) as Record<string, unknown>,
+    isStoreBroken: false,
     /** What was written to the live folder, oldest first. */
     writes: [] as { path: string; text: string; at: number }[],
     /** When a write to the live folder was asked for, landed or not. */
@@ -131,8 +133,12 @@ export function world(on: On, options: { pane?: boolean; files?: Record<string, 
     fsCalls: [] as string[],
     /** The plugin's open panes, as the app lists them. */
     panes: [] as UiPane[],
+    /** Whether a surface is attached that places panes: the mobile app is none. */
+    isPlacing: true,
     /** Whether a pane that opens is on show, or a tab behind another. */
     isOpenedShown: true,
+    /** How often the plugin opened one, closed since or not. */
+    opens: 0,
     /** How often the plugin asked for them. */
     paneChecks: 0,
     agents: [] as unknown[],
@@ -141,6 +147,12 @@ export function world(on: On, options: { pane?: boolean; files?: Record<string, 
   }
   for (const [path, text] of Object.entries(options.files ?? {})) put(path, text)
 
+  on('store.get', (_, e) => ({ value: at.store[e.key] }) as never)
+  on('store.set', (_, e) => {
+    if (at.isStoreBroken) throw new Error('locked')
+    at.store[e.key] = e.value
+    return { value: undefined }
+  })
   on('session.id', () => ({ value: at.session.id }))
   on('session.cwd', () => {
     if (at.isFolderLost) throw new Error('ENOENT')
@@ -152,6 +164,8 @@ export function world(on: On, options: { pane?: boolean; files?: Record<string, 
   on('agent.list', () => ({ value: at.agents as never }))
   on('command.register', () => ({ value: undefined }) as never)
   on('ui.open', (_, e) => {
+    at.opens += 1
+    if (!at.isPlacing) return { value: { isPlaced: false as const, reason: 'no surface places panes' } }
     at.panes = [
       ...at.panes.filter(pane => pane.id !== e.id),
       { id: e.id, title: e.title ?? e.id, isShown: at.isOpenedShown, isFocused: false, isPlaced: true },

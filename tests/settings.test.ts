@@ -102,3 +102,29 @@ test('a read under way during a save does not bring the old value back', async (
 
   expect((await readSettings($)).motion).toBe(false)
 })
+
+test('turning the pane on keeps the time it was turned on, and doing so again does not move it', async (_, on) => {
+  const clock = mock.clock(on, { now: 8 * HOUR })
+  const { $, store } = host(clock)
+  await saveSetting($, 'pane', true)
+  expect((await readSettings($)).paneOnAt).toBe(undefined)
+
+  await saveSetting($, 'pane', false)
+  await clock.advance(1_000)
+  await saveSetting($, 'pane', true)
+  await clock.advance(1_000)
+  await saveSetting($, 'pane', true)
+  expect(store.entries).toEqual({ pane: true, paneOnAt: 8 * HOUR + 1_000 })
+  expect((await readSettings($)).paneOnAt).toBe(8 * HOUR + 1_000)
+})
+
+test('after a save, what another session set meanwhile shows at once too', async (_, on) => {
+  const clock = mock.clock(on, { now: 9 * HOUR })
+  const { $, store } = host(clock, { pane: false })
+  await readSettings($)
+  // Another session turns the pane on, and this one does so just after.
+  Object.assign(store.entries, { pane: true, paneOnAt: 9 * HOUR + 500 })
+  await clock.advance(1_000)
+  await saveSetting($, 'pane', true)
+  expect(await readSettings($)).toEqual({ motion: true, pane: true, paneOnAt: 9 * HOUR + 500 })
+})

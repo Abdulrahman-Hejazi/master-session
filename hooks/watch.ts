@@ -92,12 +92,14 @@ type Records = {
 /** What one reader keeps from check to check. */
 type Reader = {
   files: Map<string, LiveFile>
+  /** When the pane was last turned on: a status from before does not count. */
+  paneOnAt: number
   records: Records | null
   /** Messages that set off a dot, under each id of their sender, and when they were sent. */
   sent: Map<string, number>
   dots: Dot[]
 }
-const newReader = (): Reader => ({ files: new Map(), records: null, sent: new Map(), dots: [] })
+const newReader = (): Reader => ({ files: new Map(), paneOnAt: 0, records: null, sent: new Map(), dots: [] })
 
 /** Lists the live folder, and reads the files that changed. A file or a call that fails leaves what was known. */
 async function readFiles($: EngineInterface, files: Reader['files']) {
@@ -157,10 +159,14 @@ const isSameSession = (a: { id: string; appId: string }, b: { id: string; appId:
 
 const newestFirst = (a: Seen, b: Seen) => b.activeAt - a.activeAt
 
+/** The status files that count. */
+const publishedIn = ({ files, paneOnAt }: Reader): LiveStatus[] =>
+  [...files.values()].flatMap(({ status }) => (status === null || status.at < paneOnAt ? [] : [status]))
+
 /** Each session once: its status file before its transcript, a newer file before an older one. */
 function sessionsOf(reader: Reader): Seen[] {
-  const published = [...reader.files.values()]
-    .flatMap(({ status }) => (status === null ? [] : [{ status, activeAt: status.at }]))
+  const published = publishedIn(reader)
+    .map(status => ({ status, activeAt: status.at }))
     .sort(newestFirst)
   const all: Seen[] = []
   for (const one of [...published, ...(reader.records?.unpublished ?? [])]) {
@@ -284,9 +290,6 @@ function groupNow(reader: Reader, ownId: string, now: number): { group: Group; h
   return { group: { ...people, dots: reader.dots }, hasNewDot }
 }
 
-const publishedIn = (reader: Reader) =>
-  [...reader.files.values()].flatMap(({ status }) => (status === null ? [] : [status]))
-
 /** One full read, for /subs and a pane's first draw. `useFiles` is off when nobody writes files. */
 export async function readGroup(
   $: EngineInterface,
@@ -294,7 +297,10 @@ export async function readGroup(
   { useFiles }: { useFiles: boolean },
 ): Promise<Group> {
   const reader = newReader()
-  if (useFiles) await readFiles($, reader.files)
+  if (useFiles) {
+    reader.paneOnAt = (await readSettings($)).paneOnAt ?? 0
+    await readFiles($, reader.files)
+  }
   reader.records = await readRecords($, now, publishedIn(reader))
 
   return groupNow(reader, await $.session.id(), now).group
@@ -316,9 +322,13 @@ export function watchGroup(
   const look = async () => {
     const settings = await readSettings($)
     if (!settings.pane) return
+    const { paneOnAt = 0 } = settings
+    // The files that no longer count leave their sessions to the transcripts.
+    const isTurnedOn = paneOnAt !== reader.paneOnAt
+    reader.paneOnAt = paneOnAt
     await readFiles($, reader.files)
     const startedAt = await $.clock.now()
-    if (reader.records === null || startedAt - reader.records.readAt >= RECORDS_MS) {
+    if (isTurnedOn || reader.records === null || startedAt - reader.records.readAt >= RECORDS_MS) {
       const last = reader.records
       reader.records = await readRecords($, startedAt, publishedIn(reader)).catch(
         () => last && { ...last, readAt: startedAt },

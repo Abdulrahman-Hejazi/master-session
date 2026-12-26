@@ -290,3 +290,125 @@ test('while the app does not list a session, the guard looks for it at most ever
   expect(at.clock.now()).toBe(T0 + 31_000)
   expect(at.fsCalls.filter(one => one === 'list C:/app/Claude-Data').length).toBeLessThanOrEqual(2)
 })
+
+const mountTerminal = ($: Engine) =>
+  $.ui.mount({
+    plugin: 'master-session',
+    component: 'Pane',
+    requestId: PANE,
+    surface: 'terminal',
+    props: {
+      title: 'Sub-sessions',
+      isFocused: false,
+      bodyColumns: 60,
+      placement: 'dock',
+      scroll: { offset: 0, bodyRows: 40 },
+      view: {},
+    },
+  })
+const setMaster = ($: Engine, args: '' | 'off') =>
+  $.command.run({ command: 'master-session:master-session', args } as Parameters<typeof $.command.run>[0])
+/** Lets the clock run until the transcripts were looked for `count` times more. */
+async function untilLooked(at: ReturnType<typeof world>, count: number) {
+  const before = looks(at)
+  while (looks(at) < before + count) await at.clock.advance(50)
+}
+
+for (const isCheckSlow of [false, true]) {
+  test(`off while the list that opens the pane is being read leaves no master's pane, its check ${isCheckSlow ? 'after' : 'before'} the read`, async ($, on) => {
+    on('session.surfaces', () => ({ value: ['terminal'] }))
+    on('command.run', () => ({ text: '' }))
+    const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
+    base(on)
+    await start($)
+    await at.clock.advance(1_000)
+    at.listTakesMs = 1_000
+    await setMaster($, '')
+    // Once for the role, then for the list, which has the registry from before `off`.
+    await untilLooked(at, 2)
+    at.listTakesMs = isCheckSlow ? 3_000 : 0
+    await setMaster($, 'off')
+    await at.clock.advance(100_000)
+
+    expect(await notesOf($)).toEqual([])
+    if (!isCheckSlow) expect(at.panes).toEqual([])
+    const ui = await mountTerminal($)
+    expect(await ui.find({ type: 'Text', text: /^Active in the last 30 minutes/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBe(undefined)
+    await ui.unmount()
+  })
+}
+
+test('off takes the role back though its event still reads the role from before', async ($, on) => {
+  // As the types allow: within one event a read answers with what stood at first.
+  let isOld = false
+  on('state.get', (_, e, next) =>
+    isOld && e.key === 'me' ? { value: { value: { shape: 'me-1', value: { role: 'none', groups: [] } }, version: 0 } } : next(e),
+  )
+  on('state.set', (_, e, next) => {
+    if (e.key === 'me') isOld = false
+    return next(e)
+  })
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('command.run', () => ({ text: '' }))
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
+  await start($)
+  await at.clock.advance(1_000)
+  await setMaster($, '')
+  await at.clock.advance(1_000)
+  const ui = await mountTerminal($)
+  expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBeDefined()
+
+  at.panes = []
+  await at.clock.advance(1_000)
+  isOld = true
+  await setMaster($, 'off')
+  await at.clock.advance(1_000)
+  isOld = false
+  expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('a list read that a new group overtook is repeated at the next look, not after 30 s', async ($, on) => {
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  const at = world(on, {
+    files: {
+      [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate'),
+      [`${RECORDS}/${APP}.json`]: record(['conversation-1'], 'platform'),
+      [REGISTRY]: 'conversation-1\t2026-12-05\n',
+    },
+  })
+  await start($)
+  await at.clock.advance(1_000)
+  const ui = await mountTerminal($)
+  at.listTakesMs = 1_000
+  await untilLooked(at, 1)
+  // While the list is read, this session starts one of another group.
+  at.listTakesMs = 0
+  at.put(`${PROJECT}/late.jsonl`, BRIEF + row({ type: 'custom-title', customTitle: 'late-sub' }))
+  at.put(`${PROJECT}/conversation-1.jsonl`, prompt('Coordinate') + starts(GROUP))
+  await $.tool.call({ tool: 'mcp__ccd_session__start_session', title: 'billing-api', prompt: '' } as unknown as Parameters<
+    typeof $.tool.call
+  >[0])
+  await at.clock.advance(8_000)
+  expect(await ui.find({ type: 'Text', text: /late-sub/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('/subs that waited for a list read which was overtaken answers with what is there now', async ($, on) => {
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('hello') } })
+  const run = (args = '') => $.command.run({ command: 'subs', args } as Parameters<typeof $.command.run>[0])
+  await start($)
+  await at.clock.advance(1_000)
+  await run()
+  await at.clock.advance(1_000)
+  at.listTakesMs = 1_000
+  await untilLooked(at, 1)
+  const asked = run()
+  await at.clock.settle()
+  at.listTakesMs = 0
+  at.put(`${PROJECT}/other.jsonl`, prompt('Look') + row({ type: 'custom-title', customTitle: 'docs' }))
+  await $.turn.start({ text: 'hello', turnId: 't1' })
+  await at.clock.advance(8_000)
+  expect((await asked).text).toContain('docs: working')
+})

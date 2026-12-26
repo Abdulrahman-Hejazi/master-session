@@ -4,10 +4,22 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, On } from 'claude-code'
 
-import type { Group, LiveAgent, LiveState, LiveStatus, StepStatus, WorkView } from '../types'
+import type { Group, LiveState, LiveStatus, WorkView } from '../types'
 import { GLIDE_MS, drawDiagram, type Placed, type Scene } from './diagram'
 import { stateText } from './live'
-import { STATE_COLOR, byAttention, overview, queuedLabel, stateLabel, stateOf } from './look'
+import {
+  STATE_COLOR,
+  STEP_MARK,
+  agentText,
+  byAttention,
+  contextText,
+  earlierText,
+  fitPath,
+  overview,
+  queuedLabel,
+  stateLabel,
+  stateOf,
+} from './look'
 import { firstLine, foldersOf, progressOf, stepsOf } from './parse'
 import { saveSetting, type Settings } from './settings'
 import { PANE, watchGroup } from './watch'
@@ -31,8 +43,6 @@ const motion = atom({ plugin: 'master-session', key: 'motion' } as const, { isOn
   shape: 'motion-1',
 })
 
-const STEP_MARK: Record<StepStatus, string> = { completed: '✓', in_progress: '▸', pending: '○' }
-
 const OPEN_TOOL = 'mcp__ccd_window__open_session_in'
 /** The app may ask the person first; silent for longer, it is taken not to answer. */
 const ANSWER_MS = 30_000
@@ -47,8 +57,6 @@ const WIDE_COLUMNS = 60
 
 /** From here on the context bar warns, in percent. */
 const NEARLY_FULL = 80
-/** Steps finished earlier that are named. */
-const MAX_EARLIER = 5
 
 /** The Client that tells whether the system asks for less motion. */
 const LESS_MOTION = 'less-motion'
@@ -69,7 +77,7 @@ export async function drawnViews($: EngineInterface): Promise<{ isDiagram: boole
 export const isDiagramFollowed = () => diagram !== undefined
 
 /** Follows the group for the diagram and the details, once, until the pane is closed or `leaveDiagram`. */
-export function followDiagram($: EngineInterface, whenOpen: () => Promise<void>) {
+export function followDiagram($: EngineInterface, whenOpen: (isShown: boolean) => Promise<void>) {
   diagram ??= watchGroup(
     $,
     (now, settings) => void show($, now, settings).catch(() => undefined),
@@ -80,7 +88,7 @@ export function followDiagram($: EngineInterface, whenOpen: () => Promise<void>)
     async isShown => {
       if (isShown) await endDots($)
       else keepDots()
-      await whenOpen()
+      await whenOpen(isShown)
     },
   )
 }
@@ -304,36 +312,6 @@ async function groupView($: EngineInterface, table: Table, now: Group, columns: 
 
 // ---------- one session's details ----------
 
-const tokens = (count: number) =>
-  count < 1_000 ? `${count}` : count < 1_000_000 ? `${Math.round(count / 1_000)}k` : `${+(count / 1_000_000).toFixed(1)}M`
-
-const AGENT_WORD: Record<string, string> = {
-  pending: 'Waiting to start',
-  running: 'Working',
-  completed: 'Done',
-  failed: 'Failed',
-  killed: 'Stopped',
-}
-const agentText = ({ status, done, total }: LiveAgent) =>
-  `${AGENT_WORD[status] ?? status}${total > 0 ? `, ${done}/${total}` : ''}`
-
-function earlierText(finished: string[]): string {
-  const more = finished.length - MAX_EARLIER
-  const named = finished.slice(0, MAX_EARLIER).map(one => firstLine(one, 60)).join(', ')
-
-  return `Done earlier: ${named}${more > 0 ? ` and ${more} more` : ''}`
-}
-
-/** A row's room for a path in `columns`: a longer one loses its start, at a folder where it can. */
-function fitPath(path: string, columns: number): string {
-  const letters = [...path]
-  if (letters.length <= columns) return path
-  const tail = letters.slice(1 - Math.max(2, columns)).join('')
-  const folder = tail.indexOf('/')
-
-  return `…${folder === -1 ? tail : tail.slice(folder)}`
-}
-
 async function detailsView($: EngineInterface, table: Table, now: Group, status: LiveStatus, columns: number) {
   const { Box, Text, Button, Progress } = table
   // The diagram that comes back is a new one: no dot of this one may run again.
@@ -423,7 +401,7 @@ async function detailsView($: EngineInterface, table: Table, now: Group, status:
             label="Context"
             value={context.percent}
             max={100}
-            valueText={`${context.percent}% full, ${tokens(context.tokens)} of ${tokens(context.window)} tokens`}
+            valueText={contextText(context)}
             color={context.percent >= NEARLY_FULL ? 'warning' : undefined}
           />
         )}

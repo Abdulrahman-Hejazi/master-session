@@ -323,6 +323,41 @@ test('with the pane turned off nothing is written, and the file already there st
   expect(at.disk.has(`${LIVE}/${APP}.json`)).toBe(true)
 })
 
+test('once the pane is on again, a session writes at its next event though nothing changed', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await endTurn($)
+  await at.clock.advance(10_000)
+  const before = at.writes.length
+  await state($, 'idle')
+  await at.clock.advance(1_000)
+  expect(at.writes).toHaveLength(before)
+
+  // Another session turns the pane off, and later on.
+  at.store.pane = false
+  await at.clock.advance(60_000)
+  Object.assign(at.store, { pane: true, paneOnAt: at.clock.now() })
+  await at.clock.advance(10_000)
+  expect(at.writes).toHaveLength(before)
+  await state($, 'idle')
+  await at.clock.advance(1_000)
+  expect(at.writes).toHaveLength(before + 1)
+  await state($, 'idle')
+  await at.clock.advance(1_000)
+  expect(at.writes).toHaveLength(before + 1)
+})
+
+test('what happens just after the pane was turned on elsewhere is not lost', async ($, on) => {
+  const at = world(on, { pane: false, files: SUB })
+  await open($, at)
+  await state($, 'busy')
+  await at.clock.advance(1_000)
+  Object.assign(at.store, { pane: true, paneOnAt: at.clock.now() })
+  await state($, 'waiting', 'permission prompt')
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ state: 'waiting', why: 'approval' })
+})
+
 test('a working session writes again after a minute without events; a resting one does not', async ($, on) => {
   const at = world(on, { files: SUB })
   await open($, at)
