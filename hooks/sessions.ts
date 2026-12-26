@@ -1,8 +1,9 @@
 // Finding the sessions of a master-session group on disk, and what each is
 // doing. No drawing here: the pane's module calls readSessions each refresh.
-import type { EngineInterface } from 'claude-code'
+import { atom, read } from 'claude-code'
+import type { AgentInfo, EngineInterface } from 'claude-code'
 
-import type { Me, Role, WorkView } from '../types'
+import type { AgentWork, Me, Role, WorkView } from '../types'
 import {
   STARTS_SESSIONS,
   baseName,
@@ -34,6 +35,14 @@ const SCAN_STEP = 4_000_000
 const MAX_SCANNED = 10
 /** Earlier conversations of an app session (one per /clear) read for finished steps. */
 const MAX_EARLIER = 3
+/** A finished subagent stays listed this long. */
+const AGENT_KEEP_MS = 15 * 60_000
+
+/** What the tool.call hook has seen each subagent do, by its id. register.tsx, which
+ *  writes it, declares the same one: Claude Code wants an atom declared in the file that uses it. */
+const agentWork = atom({ plugin: 'master-session', key: 'agentWork' } as const, {}, {
+  shape: 'work-1',
+})
 
 // Caches by transcript path. A reload empties them, which costs one re-read.
 /** The group a transcript's first prompt names: fixed once written. */
@@ -54,6 +63,11 @@ export async function configDir($: EngineInterface): Promise<string> {
   return `${home}/.claude`
 }
 
+/** Where every session of a group keeps its status file. */
+export async function liveDir($: EngineInterface): Promise<string> {
+  return `${await configDir($)}/master-session-live`
+}
+
 /** What a desktop-app session record says about its conversations. */
 export type AppRecord = {
   /** The conversation (Claude Code session id) it runs now. */
@@ -61,6 +75,7 @@ export type AppRecord = {
   /** Every conversation it has had, the current one included: one per /clear. */
   all: string[]
   isArchived: boolean
+  title?: string
 }
 /** Parsed records by path, kept while the file's size and time are unchanged. */
 const records = new Map<string, { size: number; mtime: number; record: AppRecord }>()
@@ -73,9 +88,17 @@ export type AppSessions = {
   siblingsOf: Map<string, string[]>
   /** Conversations of archived app sessions. */
   archived: Set<string>
+  /** Conversation id → its app session's own id (`local_…`) and title. */
+  nameOf: Map<string, { appId: string; title: string }>
 }
+const noAppSessions = (): AppSessions => ({
+  currentOf: new Map(),
+  siblingsOf: new Map(),
+  archived: new Set(),
+  nameOf: new Map(),
+})
 /** The last answer of appSessions, for the guard's registry check between refreshes. */
-let lastApp: AppSessions = { currentOf: new Map(), siblingsOf: new Map(), archived: new Set() }
+let lastApp = noAppSessions()
 export const knownSiblings = (id: string): string[] => lastApp.siblingsOf.get(id) ?? [id]
 
 /** Folders holding the desktop app's Code session records: one per signed-in account. */
@@ -105,7 +128,7 @@ async function sessionRecordDirs($: EngineInterface): Promise<string[]> {
  * sessions are flagged in the record and listed in `archived-sessions.idx`.
  */
 export async function appSessions($: EngineInterface): Promise<AppSessions> {
-  const app: AppSessions = { currentOf: new Map(), siblingsOf: new Map(), archived: new Set() }
+  const app = noAppSessions()
   for (const dir of await sessionRecordDirs($)) {
     const archivedIds = new Set(archivedIn(await $.fs.read(`${dir}/archived-sessions.idx`).catch(() => '')))
     for (const entry of await $.fs.list(dir).catch(() => [])) {
@@ -119,10 +142,12 @@ export async function appSessions($: EngineInterface): Promise<AppSessions> {
       const { record } = kept
       const current = record.current ?? record.all[record.all.length - 1]
       if (current === undefined) continue
-      const isArchived = record.isArchived || archivedIds.has(entry.name.slice(0, -'.json'.length))
+      const appId = entry.name.slice(0, -'.json'.length)
+      const isArchived = record.isArchived || archivedIds.has(appId)
       for (const id of record.all) {
         app.currentOf.set(id, current)
         app.siblingsOf.set(id, record.all)
+        app.nameOf.set(id, { appId, title: record.title ?? '' })
         if (isArchived) app.archived.add(id)
       }
     }
@@ -142,7 +167,9 @@ export function recordOf(text: string): AppRecord {
     const last = isId(parsed.lastAssistantCliSessionId) ? parsed.lastAssistantCliSessionId : null
     const all = [...prior, last, current].filter((id, i, list): id is string => isId(id) && list.indexOf(id) === i)
 
-    return { current, all, isArchived: parsed.isArchived === true }
+    const title = isId(parsed.title) ? parsed.title : undefined
+
+    return { current, all, isArchived: parsed.isArchived === true, title }
   } catch {
     return { current: null, all: [], isArchived: false }
   }
@@ -157,7 +184,6 @@ export function archivedIn(index: string): string[] {
     return []
   }
 }
-
 
 function ago(ms: number): string {
   const min = Math.floor(ms / 60_000)
@@ -231,6 +257,14 @@ async function tailOf($: EngineInterface, file: Transcript): Promise<Parsed> {
   return parsed
 }
 
+/** What this session's own transcript says so far; null when it has none on disk yet. */
+export async function ownTranscript($: EngineInterface): Promise<Parsed | null> {
+  const { transcriptPath: path } = await $.session.info()
+  const stat = path === '' ? undefined : await $.fs.stat(path).catch(() => undefined)
+
+  return stat ? tailOf($, { path, id: '', size: stat.size, mtime: stat.mtimeMs }) : null
+}
+
 async function sessionView(
   $: EngineInterface,
   file: Transcript,
@@ -280,8 +314,8 @@ async function sessionView(
   }
 }
 
-/** Works out this session's role and group, then the sessions to show. */
-export async function readSessions($: EngineInterface, now: number) {
+/** This session's role, from its own transcripts and the registry, and the sessions around it. */
+async function lookAround($: EngineInterface, now: number) {
   const ownId = await $.session.id()
   const dir = await configDir($)
   const registry = mastersIn(await $.fs.read(`${dir}/master-sessions.txt`).catch(() => ''))
@@ -328,10 +362,20 @@ export async function readSessions($: EngineInterface, now: number) {
   const groups = new Set<string>(ownGroup ? [ownGroup] : [])
   if (isMaster) for (const group of ownScan?.groups ?? []) groups.add(group)
 
-  // Who is in my group? Sub-sessions are known by their brief's group; a
-  // master names the sessions it started by title, and once one of a group
-  // matches, the group brings in the rest (a renamed one included).
-  const members: { file: Transcript; role: Role }[] = []
+  return { ownId, own, ownScan, role, groups, all, others, app, byId, siblings, isRegistered, groupOf, scanAll }
+}
+
+type Member = { file: Transcript; role: Role }
+
+/**
+ * Who is in my group? Sub-sessions are known by their brief's group; a
+ * master names the sessions it started by title, and once one of a group
+ * matches, the group brings in the rest (a renamed one included).
+ */
+async function groupMembers($: EngineInterface, around: Awaited<ReturnType<typeof lookAround>>) {
+  const { own, ownScan, role, others, isRegistered, groupOf, scanAll } = around
+  const groups = new Set(around.groups)
+  const members: Member[] = []
   const subs: { file: Transcript; group: string; title: string }[] = []
   const notSubs: Transcript[] = []
   for (const file of others) {
@@ -339,7 +383,7 @@ export async function readSessions($: EngineInterface, now: number) {
     if (group === null) notSubs.push(file)
     else subs.push({ file, group, title: (await tailOf($, file)).title ?? '' })
   }
-  if (isMaster) {
+  if (role === 'master') {
     for (const sub of subs) if (ownScan?.titles.has(sub.title)) groups.add(sub.group)
   }
   for (const sub of subs) if (groups.has(sub.group)) members.push({ file: sub.file, role: 'sub' })
@@ -357,6 +401,38 @@ export async function readSessions($: EngineInterface, now: number) {
       }
     }
   }
+
+  return { groups, members }
+}
+
+/** This session's own part, without reading what the others are doing. */
+export async function findMe(
+  $: EngineInterface,
+  now: number,
+): Promise<Me & { startedTitles: string[]; title: string; appId: string; hasMaster: boolean }> {
+  const around = await lookAround($, now)
+  const { role, ownId, own, ownScan, app } = around
+  const { appId = '', title = '' } = app.nameOf.get(ownId) ?? {}
+  if (role === 'none') return { role, groups: [], startedTitles: [], title, appId, hasMaster: false }
+  const { groups, members } = await groupMembers($, around)
+  // The app names a group after the session that starts it.
+  if (role === 'master' && appId !== '') groups.add(appId)
+
+  return {
+    role,
+    groups: [...groups],
+    startedTitles: [...(ownScan?.titles ?? [])],
+    title: title || (own && (await tailOf($, own)).title) || '',
+    appId,
+    hasMaster: role === 'master' || members.some(member => member.role === 'master'),
+  }
+}
+
+/** Works out this session's role and group, then the sessions to show. */
+export async function readSessions($: EngineInterface, now: number) {
+  const around = await lookAround($, now)
+  const { role, all, others, app, byId, siblings, isRegistered, groupOf } = around
+  const { groups, members } = await groupMembers($, around)
   if (role === 'none') {
     for (const file of others) {
       if (now - file.mtime > LOOSE_WINDOW_MS) break
@@ -367,7 +443,7 @@ export async function readSessions($: EngineInterface, now: number) {
 
   // One row per app session, shown by its current conversation (or its newest
   // one on disk). Archived sessions still link a group above, but aren't listed.
-  const rows = new Map<string, { file: Transcript; role: Role }>()
+  const rows = new Map<string, Member>()
   for (const member of members) {
     if (app.archived.has(member.file.id)) continue
     const key = app.currentOf.get(member.file.id) ?? member.file.id
@@ -394,4 +470,42 @@ export async function readSessions($: EngineInterface, now: number) {
   }
 
   return { views, me: { role, groups: [...groups] } satisfies Me }
+}
+
+function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
+  const isFinished = ['completed', 'failed', 'killed'].includes(agent.status)
+  const progress = progressOf(work?.plan ?? [], isFinished)
+  const files = work?.files ?? []
+
+  return {
+    id: agent.id,
+    kind: 'agent',
+    role: 'none',
+    title: agent.description || agent.name || agent.type,
+    cwd: agent.cwd,
+    status: agent.status,
+    isActive: agent.status === 'running',
+    ...progress,
+    percent: progress.percent ?? (agent.status === 'completed' ? 1 : null),
+    current: progress.current || firstLine(agent.label),
+    steps: stepsOf(work?.plan ?? [], isFinished),
+    finished: [],
+    folders: foldersOf(files, agent.cwd),
+    files: files.map(one => ({ ...one, path: shortPath(one.path, agent.cwd) })),
+    queued: 0,
+  }
+}
+
+/** This session's own subagents, newest first. */
+export async function readAgents($: EngineInterface, now: number): Promise<WorkView[]> {
+  const list = await $.agent.list().catch(() => [] as AgentInfo[])
+  const work = await read($, agentWork)
+
+  return list
+    .filter(agent => {
+      const isOver = ['completed', 'failed', 'killed'].includes(agent.status)
+      return !isOver || now - agent.startTime < AGENT_KEEP_MS
+    })
+    .sort((a, b) => b.startTime - a.startTime)
+    .map(agent => agentView(agent, work[agent.id]))
 }

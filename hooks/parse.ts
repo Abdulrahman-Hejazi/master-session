@@ -18,7 +18,7 @@ export const MAX_FINISHED = 15
 
 type Args = Record<string, unknown>
 
-const isPlanTool = (tool: string) =>
+export const isPlanTool = (tool: string) =>
   tool === 'TodoWrite' || tool.endsWith('__update_plan')
 
 /** The file a tool call touches, if it touches one. */

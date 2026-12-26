@@ -1,0 +1,516 @@
+// This session's status file: what other sessions' panes know of it.
+//
+// It runs inside every session, so an event never waits for it: each hook
+// passes its event on first and only then notes what changed. One write a
+// second at most puts the latest state on disk, and only in a session that is
+// in a group. A message's text is looked at for its sender and never kept.
+import type { EngineInterface, Register, SessionState, TurnCompleteReason } from 'claude-code'
+
+import type { LiveMessage, LiveStatus, PlanStep, Touch } from '../types'
+import { deriveState, parseStatus } from './live'
+import { addFinished, addTouch, applyPlan, baseName, isPlanTool, retired, shortPath, stepsOf, touchOf } from './parse'
+import { findMe, liveDir, ownTranscript, readAgents } from './sessions'
+import { readSettings } from './settings'
+
+const WRITE_GAP_MS = 1_000
+/** A working session writes this often without any change, so readers know it is alive. */
+const REFRESH_MS = 60_000
+/** How often a sub-session looks for a master it has not found yet. */
+const MASTER_RETRY_MS = 30_000
+/** A message leaves the record this long after it was sent or taken in. */
+const MESSAGE_KEEP_MS = 5 * 60_000
+/** A status file nobody touched for this long is deleted. */
+const FILE_KEEP_MS = 24 * 60 * 60_000
+
+const SEND_TOOL = 'mcp__ccd_session_mgmt__send_message'
+const START_TOOL = 'mcp__ccd_session__start_session'
+
+type Conversation = {
+  id: string
+  plan: PlanStep[]
+  /** A turn was answered since the task list last changed: the app checked its running step off. */
+  isPlanSettled: boolean
+  finished: string[]
+  files: Touch[]
+  context: LiveStatus['context']
+  endReason: TurnCompleteReason | undefined
+  tookMs: number | null
+  hasPrompt: boolean
+}
+const newConversation = (id: string): Conversation => ({
+  id,
+  plan: [],
+  isPlanSettled: false,
+  finished: [],
+  files: [],
+  context: null,
+  endReason: undefined,
+  tookMs: null,
+  hasPrompt: false,
+})
+
+let talk = newConversation('')
+let me: Awaited<ReturnType<typeof findMe>> = {
+  role: 'none',
+  groups: [],
+  startedTitles: [],
+  title: '',
+  appId: '',
+  hasMaster: false,
+}
+/** Null until the engine says. */
+let doing: SessionState | null = null
+let messages: LiveMessage[] = []
+let messageCount = 0
+let turnStartedAt = 0
+/** Messages the turn took in, and when it took the first. */
+let turnTook: { count: number; at: number | null } = { count: 0, at: null }
+
+// ---------- noting what happened, after the event it came from ----------
+
+let notes: Promise<void> = Promise.resolve()
+
+/** Notes run one at a time and in the order of their events. An error loses the note, never the event. */
+function note($: EngineInterface, work: (now: number) => void | Promise<void>) {
+  const at = $.clock.now()
+  at.catch(() => undefined)
+  notes = notes.then(async () => work(await at)).catch(() => undefined)
+}
+
+/** Turns to the conversation the session runs now: a /clear starts another under the same app session. */
+async function followConversation($: EngineInterface): Promise<boolean> {
+  const id = await $.session.id()
+  if (id === talk.id) return false
+  const before = talk
+  talk = newConversation(id)
+  const said = await ownTranscript($).catch(() => null)
+  if (said) {
+    talk.plan = said.plan
+    talk.isPlanSettled = said.isTurnEnded
+    talk.finished = said.finished
+    talk.files = said.files
+    talk.endReason = said.isTurnEnded ? 'answer' : undefined
+  }
+  if (me.appId !== '') {
+    talk.finished = addFinished(addFinished(before.finished, retired(before.plan, [], before.isPlanSettled)), talk.finished)
+  }
+
+  return true
+}
+
+const isQueued = (one: LiveMessage) => one.direction === 'received' && one.takenAt === undefined
+
+/** Marks the oldest messages of the queue as taken in. */
+function takeIn(count: number, now: number) {
+  let left = count
+  messages = messages.map(one => {
+    if (left === 0 || !isQueued(one)) return one
+    left -= 1
+    turnTook = { count: turnTook.count + 1, at: turnTook.at ?? now }
+    return { ...one, takenAt: now }
+  })
+}
+
+/** The messages still worth showing: a queued one however old it is. */
+const recent = (now: number) =>
+  messages.filter(one => isQueued(one) || now - (one.takenAt ?? one.at) <= MESSAGE_KEEP_MS)
+
+function addMessage(direction: LiveMessage['direction'], peer: string, at: number): string {
+  messageCount += 1
+  const id = `${direction}-${at}-${messageCount}`
+  messages = [...recent(at), { id, direction, peer, at }]
+
+  return id
+}
+
+/** A session's app id as a message names it; any other address is not one. */
+const peerOf = (address: unknown) =>
+  typeof address === 'string' && /^local_[\w-]+$/.test(address) ? address : ''
+
+/**
+ * How many other sessions' messages a text holds: a row can carry several, each
+ * in its envelope. `isPeer` says the engine calls it a peer's, envelope or not.
+ * A subagent's report to its own session comes as a peer's too, and is none.
+ */
+function messagesIn(text: string, isPeer: boolean): number {
+  const envelopes = text.match(/^\s*<cross-session-message\s/gm)?.length ?? 0
+  if (envelopes > 0) return envelopes
+
+  return isPeer && !/^\s*<agent-message\s/m.test(text) ? 1 : 0
+}
+
+/** The task list after one call of a tool that sets it. */
+function notePlan(tool: string, args: Record<string, unknown>) {
+  const plan = applyPlan(talk.plan, tool, args)
+  talk.finished = addFinished(talk.finished, retired(talk.plan, plan, talk.isPlanSettled))
+  talk.plan = plan
+  talk.isPlanSettled = false
+}
+
+// ---------- who this session is ----------
+
+let checks: Promise<void> = Promise.resolve()
+/** When an answer that may have come too early is asked for again. */
+let recheckAt: 'call' | 'turn-end' | null = null
+let masterRetry: { cancel: () => void } | undefined
+
+/**
+ * Finds this session's role. A first prompt, and the app's record of a new
+ * conversation, can reach the disk a moment after the turn began: so unless
+ * the answer `isSure`, "in no group" is asked again before it is believed.
+ */
+function checkRole($: EngineInterface, isSure = false) {
+  recheckAt = null
+  checks = checks
+    .then(() => findRole($, isSure))
+    .catch(() => {
+      recheckAt = 'turn-end'
+    })
+}
+
+async function findRole($: EngineInterface, isSure: boolean) {
+  masterRetry?.cancel()
+  masterRetry = undefined
+  try {
+    const found = await findMe($, await $.clock.now())
+    // The app does not list this conversation yet, though it knew the one before.
+    const isEarly = found.appId === '' && me.appId !== ''
+    if (!isSure && (found.role === 'none' || found.appId === '')) recheckAt = 'call'
+    else if (isEarly) recheckAt = 'turn-end'
+    if (found.role === 'none' && me.role !== 'none') {
+      if (isEarly || !isSure) return
+      forget($)
+    }
+    me = { ...found, appId: found.appId || me.appId, title: found.title || me.title }
+    changed($)
+  } finally {
+    if (me.role === 'sub' && !me.hasMaster) masterRetry = $.clock.after(MASTER_RETRY_MS, () => void retryMaster($))
+  }
+}
+
+async function retryMaster($: EngineInterface) {
+  if ((await readSettings($)).pane) return checkRole($)
+  masterRetry = $.clock.after(MASTER_RETRY_MS, () => void retryMaster($))
+}
+
+/** For a change of the registry, which is written before this is called. */
+export function roleChanged($: EngineInterface): void {
+  checkRole($, true)
+}
+
+// ---------- the file ----------
+
+export const liveFileName = (status: { appId: string; id: string }) => `${status.appId || status.id}.json`
+
+let writes: Promise<void> = Promise.resolve()
+let isWriteDue = false
+let lastWriteAt = -Infinity
+/** What is on disk: its path, and its text but for the time. */
+let written = { path: '', text: '' }
+let isRefreshDue = false
+let refresh: { cancel: () => void } | undefined
+
+/** Asks for a write: at once, or a second after the last one. */
+function changed($: EngineInterface) {
+  if (me.role === 'none' || isWriteDue) return
+  isWriteDue = true
+  const run = () => {
+    isWriteDue = false
+    writes = writes.then(() => write($)).catch(() => undefined)
+  }
+  $.clock
+    .now()
+    .then(now => {
+      const wait = Math.min(WRITE_GAP_MS, Math.max(0, lastWriteAt + WRITE_GAP_MS - now))
+      lastWriteAt = now + wait
+      if (wait === 0) run()
+      else $.clock.after(wait, run)
+    })
+    .catch(() => {
+      isWriteDue = false
+    })
+}
+
+function keepFresh($: EngineInterface) {
+  refresh?.cancel()
+  refresh = $.clock.after(REFRESH_MS, () => {
+    refresh = undefined
+    isRefreshDue = true
+    changed($)
+  })
+}
+
+async function statusNow($: EngineInterface, now: number): Promise<LiveStatus> {
+  const cwd = await $.session.cwd()
+  const agents = await readAgents($, now)
+  messages = recent(now)
+
+  return {
+    v: 1,
+    id: talk.id,
+    appId: me.appId,
+    role: me.role,
+    groups: me.groups,
+    startedTitles: me.startedTitles,
+    title: me.title || baseName(cwd) || talk.id.slice(0, 8),
+    cwd,
+    ...deriveState({ ...(doing ?? { status: 'idle' }), endReason: talk.endReason, steps: talk.plan }),
+    steps: stepsOf(talk.plan, talk.isPlanSettled),
+    finished: talk.finished,
+    files: talk.files.map(one => ({ ...one, path: shortPath(one.path, cwd) })),
+    agents: agents.map(({ id, title, status, done, total }) => ({ id, title, status, done, total })),
+    messages,
+    context: talk.context,
+    tookMs: talk.tookMs,
+    at: now,
+  }
+}
+
+async function write($: EngineInterface) {
+  const isRefresh = isRefreshDue
+  isRefreshDue = false
+  if (me.role === 'none' || talk.id === '') return
+  const status = await statusNow($, await $.clock.now())
+  if (status.state !== 'working') {
+    refresh?.cancel()
+    refresh = undefined
+  } else if (refresh === undefined) keepFresh($)
+  if (!(await readSettings($)).pane) return
+  const path = `${await liveDir($)}/${liveFileName(status)}`
+  const text = JSON.stringify({ ...status, at: 0 })
+  if (!isRefresh && path === written.path && text === written.text) return
+  const before = written.path
+  // Until it lands, nothing is known to be on disk: the next change writes again.
+  written = { path: before, text: '' }
+  if (status.state === 'working') keepFresh($)
+  await $.fs.write(path, JSON.stringify(status))
+  written = { path, text }
+  // The app session's id was learned late, or the conversation changed: one file a session.
+  if (before !== '' && before !== path) await $.fs.remove(before).catch(() => undefined)
+}
+
+/** The session left its group: its file goes, after any write under way. */
+function forget($: EngineInterface) {
+  const name = liveFileName({ appId: me.appId, id: talk.id })
+  refresh?.cancel()
+  refresh = undefined
+  writes = writes
+    .then(async () => {
+      // Before this load's first write, the file is the one an earlier load left.
+      const path = written.path || `${await liveDir($)}/${name}`
+      written = { path: '', text: '' }
+      await $.fs.remove(path)
+    })
+    .catch(() => undefined)
+}
+
+/** Deletes the files of sessions gone for a day: only ones this plugin wrote. */
+async function sweep($: EngineInterface) {
+  const dir = await liveDir($)
+  const now = await $.clock.now()
+  for (const entry of await $.fs.list(dir)) {
+    if (entry.kind !== 'file' || !entry.name.endsWith('.json') || now - entry.mtimeMs < FILE_KEEP_MS) continue
+    const status = parseStatus(await $.fs.read(`${dir}/${entry.name}`).catch(() => ''))
+    // Its session may have come back since the folder was listed.
+    if (status === null || liveFileName(status) !== entry.name || now - status.at < FILE_KEEP_MS) continue
+    await $.fs.remove(`${dir}/${entry.name}`).catch(() => undefined)
+  }
+}
+
+// ---------- the events ----------
+
+/** At `session.start`, which a reload raises too. One module can hook it once, so register.tsx calls this. */
+export function startPublishing($: EngineInterface): void {
+  note($, async () => {
+    await followConversation($)
+    // Only changes are raised: what the session is doing now is read once.
+    const { state } = await $.session.info()
+    doing ??= state ?? null
+  })
+  checks = checks
+    .then(() => notes)
+    .then(() => sweep($))
+    .catch(() => undefined)
+  checkRole($)
+}
+
+/** Looks at an event that was passed on already; what goes wrong in looking never reaches it. */
+function passing<R>(passed: Promise<R>, look: () => void): Promise<R> {
+  try {
+    look()
+  } catch {
+    // A lost note is better than a disturbed session.
+  }
+
+  return passed
+}
+
+/** Looks at an event's result; a failed event has none. */
+function onceDone<R>(passed: Promise<R>, look: (result: R) => void) {
+  passed.then(look).catch(() => undefined)
+}
+
+export function hookPublisher(on: Parameters<Register>[0]): void {
+  // After a /clear or a resume no session.start comes, but this does.
+  on('classic.SessionStart', ($, e, next) =>
+    passing(next(e), () => {
+      note($, async () => {
+        if (!(await followConversation($))) return
+        checkRole($)
+        changed($)
+      })
+    }),
+  )
+
+  on('session.state', ($, e, next) =>
+    passing(next(e), () => {
+      const { status, waitingFor } = e
+      note($, () => {
+        doing = { status, waitingFor }
+        if (status === 'idle') {
+          // At rest the queue is empty, so a message older than the last turn was taken in by it.
+          messages = messages.map(one =>
+            isQueued(one) && one.at < turnStartedAt ? { ...one, takenAt: turnStartedAt } : one,
+          )
+        }
+        changed($)
+      })
+    }),
+  )
+
+  on('turn.start', ($, e, next) =>
+    passing(next(e), () => {
+      if (e.agentId !== undefined) return note($, () => changed($))
+      const held = messagesIn(e.text, false)
+      note($, async now => {
+        await followConversation($)
+        talk.endReason = undefined
+        turnStartedAt = now
+        // The row of its prompt was appended just before, and took them in already.
+        takeIn(Math.max(0, held - turnTook.count), now)
+        if (!talk.hasPrompt) {
+          talk.hasPrompt = true
+          checkRole($)
+        }
+        changed($)
+      })
+    }),
+  )
+
+  on('turn.complete', ($, e, next) =>
+    passing(next(e), () => {
+      if (e.agentId !== undefined) return note($, () => changed($))
+      const { reason } = e
+      note($, now => {
+        talk.endReason = reason
+        if (reason === 'answer') talk.isPlanSettled = true
+        talk.tookMs = turnTook.at === null ? null : now - turnTook.at
+        turnTook = { count: 0, at: null }
+        // A short turn can end before the check it began: that one says if another is due.
+        void checks.then(() => {
+          if (recheckAt !== null) checkRole($, true)
+        })
+        changed($)
+      })
+    }),
+  )
+
+  on('session.measure', ($, e, next) =>
+    passing(next(e), () => {
+      const { tokens, window, percent } = e.context
+      note($, () => {
+        talk.context = tokens === undefined || percent === undefined ? null : { tokens, window, percent }
+        changed($)
+      })
+    }),
+  )
+
+  on('session.send', ($, e, next) => {
+    const passed = next(e)
+
+    return passing(passed, () => {
+      const peer = peerOf(e.to)
+      onceDone(passed, sent => {
+        if (sent.isDelivered) noteSent($, peer)
+      })
+    })
+  })
+
+  on('session.receive', ($, e, next) => {
+    const passed = next(e)
+
+    return passing(passed, () => {
+      if (e.agentId !== undefined || e.origin.kind !== 'peer' || messagesIn(e.text, true) === 0) return
+      const peer = peerOf(/<cross-session-message\s(?:[^>]*\s)?from="([^"]*)"/.exec(e.text)?.[1])
+      let id = ''
+      // Noted at once, since the row that takes it in may follow closely.
+      note($, now => {
+        id = addMessage('received', peer, now)
+        changed($)
+      })
+      onceDone(passed, got => {
+        if (got.consumed === undefined) return
+        // Another plugin took it: it never was in the queue.
+        note($, () => {
+          messages = messages.filter(one => one.id !== id)
+          changed($)
+        })
+      })
+    })
+  })
+
+  // A message is taken in as the row that starts a turn (`prompt`) or as one
+  // handed to the turn under way (`delivery`).
+  on('session.append', { door: ['prompt', 'delivery'] }, ($, e, next) =>
+    passing(next(e), () => {
+      if (e.agentId !== undefined) return
+      const text = e.message.content.map(block => (block.type === 'text' ? block.text : '')).join('\n')
+      const count = messagesIn(text, e.origin.kind === 'peer')
+      if (count === 0) return
+      note($, now => {
+        takeIn(count, now)
+        changed($)
+      })
+    }),
+  )
+
+  // The guard is the one hook this event may have without a matcher; this one hears every tool as well.
+  on('tool.call', { tool: /./ }, ($, e, next) => {
+    const passed = next(e)
+
+    return passing(passed, () => {
+      const tool: string = e.tool
+      const args = e as unknown as Record<string, unknown>
+      // Only these arguments are held on to: others can carry a message's text.
+      const planArgs = isPlanTool(tool) ? args : null
+      if (e.agentId !== undefined) {
+        // register.tsx keeps a subagent's own task list; here it is only news.
+        if (planArgs) note($, () => changed($))
+      } else {
+        const touch = touchOf(tool, args, 0)
+        if (recheckAt === 'call') checkRole($, true)
+        if (planArgs || touch) {
+          note($, now => {
+            if (planArgs) notePlan(tool, planArgs)
+            if (touch) talk.files = addTouch(talk.files, { ...touch, at: now })
+            changed($)
+          })
+        }
+      }
+      if (tool !== SEND_TOOL && tool !== START_TOOL) return
+      const peer = peerOf(args.session_id)
+      onceDone(passed, ran => {
+        if (ran.deny !== undefined || ran.isError) return
+        if (tool === SEND_TOOL) noteSent($, peer)
+        else checkRole($)
+      })
+    })
+  })
+}
+
+function noteSent($: EngineInterface, peer: string) {
+  note($, now => {
+    addMessage('sent', peer, now)
+    changed($)
+  })
+}

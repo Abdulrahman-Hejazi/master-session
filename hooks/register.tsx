@@ -16,19 +16,10 @@
 //                that started sub-sessions (its transcript holds start_session)
 // A master's groups are the notes folders its transcript mentions.
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentWork, Role, StepStatus, WorkView } from '../types'
-import {
-  addTouch,
-  applyPlan,
-  firstLine,
-  foldersOf,
-  progressOf,
-  stepsOf,
-  shortPath,
-  touchOf,
-} from './parse'
+import { addTouch, applyPlan, firstLine, touchOf } from './parse'
 import {
   REGISTER_CMD,
   SHELL_TOOLS,
@@ -39,15 +30,14 @@ import {
   toolVerdict,
   type Folders,
 } from './guard'
-import { configDir, knownSiblings, readSessions } from './sessions'
+import { hookPublisher, roleChanged, startPublishing } from './publish'
+import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
 import { STATE_COLOR, byAttention, overview, queuedLabel, stateLabel, stateOf } from './look'
 import { summaryText } from './summary'
 
 const PANE = 'sub-sessions'
 /** The group summary's commands: the short name first, the original kept as an alias. */
 const SUMMARY_COMMANDS = ['subs', 'sub-sessions'] as const
-/** A finished subagent stays listed this long. */
-const AGENT_KEEP_MS = 15 * 60_000
 const REFRESH_MS = 30_000
 
 // Change a tag when that value's fields change: it declines what an
@@ -71,43 +61,6 @@ let isRefreshing = false
 let openedFor: Role = 'none'
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
-
-function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
-  const isFinished = ['completed', 'failed', 'killed'].includes(agent.status)
-  const progress = progressOf(work?.plan ?? [], isFinished)
-  const files = work?.files ?? []
-
-  return {
-    id: agent.id,
-    kind: 'agent',
-    role: 'none',
-    title: agent.description || agent.name || agent.type,
-    cwd: agent.cwd,
-    status: agent.status,
-    isActive: agent.status === 'running',
-    ...progress,
-    percent: progress.percent ?? (agent.status === 'completed' ? 1 : null),
-    current: progress.current || firstLine(agent.label),
-    steps: stepsOf(work?.plan ?? [], isFinished),
-    finished: [],
-    folders: foldersOf(files, agent.cwd),
-    files: files.map(one => ({ ...one, path: shortPath(one.path, agent.cwd) })),
-    queued: 0,
-  }
-}
-
-async function readAgents($: EngineInterface, now: number): Promise<WorkView[]> {
-  const list = await $.agent.list().catch(() => [] as AgentInfo[])
-  const work = await read($, agentWork)
-
-  return list
-    .filter(agent => {
-      const isOver = ['completed', 'failed', 'killed'].includes(agent.status)
-      return !isOver || now - agent.startTime < AGENT_KEEP_MS
-    })
-    .sort((a, b) => b.startTime - a.startTime)
-    .map(agent => agentView(agent, work[agent.id]))
-}
 
 const titleFor = (role: Role) =>
   role === 'master' ? 'Sub-sessions' : role === 'sub' ? 'Session group' : 'Sessions'
@@ -172,6 +125,7 @@ async function setMaster($: EngineInterface, isMaster: boolean) {
   else if (![id, ...knownSiblings(id)].map(one => registry.entries.delete(one)).some(Boolean)) return
   await $.fs.write(registry.path, formatRegistry(registry.entries))
   void refresh($).catch(() => undefined)
+  roleChanged($)
 }
 
 async function guardFolders($: EngineInterface): Promise<Folders> {
@@ -232,6 +186,7 @@ export const register: Register = on => {
       })
     }
     void refresh($).catch(() => undefined)
+    startPublishing($)
     $.clock.every(REFRESH_MS, () => {
       void refresh($).catch(() => undefined)
     })
@@ -351,6 +306,10 @@ export const register: Register = on => {
 
     return next(e)
   })
+
+  // This session's status file. Its tool.call hook stands beneath the guard
+  // above, so a call the guard refuses is never counted.
+  hookPublisher(on)
 
   // The pane: a list to scan, not a wall of cards. One line on top says how the
   // group is doing; each row leads with its name and state, then its progress,
