@@ -33,12 +33,14 @@ const MAX_OTHERS = 12
 /**
  * Runs `look` while the pane is shown, at once and then twice a second, one at
  * a time. No event tells of a pane going behind another tab or off screen, so
- * the app is asked. `whenClosed` hears that the pane is not open at all.
+ * the app is asked. `whenClosed` hears that the pane is not open at all, and
+ * `whenOpen`, before each look, that it is, shown or not.
  */
 export function whileShown(
   $: EngineInterface,
   look: () => Promise<void>,
   whenClosed: () => void = () => undefined,
+  whenOpen: (isShown: boolean) => void | Promise<void> = () => undefined,
 ): { stop: () => void } {
   let isStopped = false
   let isLooking = false
@@ -48,8 +50,9 @@ export function whileShown(
     try {
       const pane = (await $.ui.panes()).find(one => one.id === PANE)
       if (isStopped) return
-      if (pane === undefined) whenClosed()
-      else if (pane.isShown) await look()
+      if (pane === undefined) return whenClosed()
+      await whenOpen(pane.isShown)
+      if (!isStopped && pane.isShown) await look()
     } catch {
       // The next check tries again.
     } finally {
@@ -305,6 +308,7 @@ export function watchGroup(
   $: EngineInterface,
   onChange: (group: Group, settings: Settings) => void,
   whenClosed?: () => void,
+  whenOpen?: (isShown: boolean) => void | Promise<void>,
 ): { stop: () => void } {
   const reader = newReader()
   let drawn = ''
@@ -328,7 +332,7 @@ export function watchGroup(
     drawn = part
     onChange(group, settings)
   }
-  const watcher = whileShown($, look, whenClosed)
+  const watcher = whileShown($, look, whenClosed, whenOpen)
 
   return {
     stop: () => {

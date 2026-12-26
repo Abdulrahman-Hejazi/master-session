@@ -5,7 +5,7 @@ import { place } from '../hooks/diagram'
 import Motion from '../hooks/motion'
 import { liveFileName } from '../hooks/publish'
 import type { LiveMessage, LiveStatus, PlanStep, Touch } from '../types'
-import { APP, GROUP, LIVE, PROJECT, RECORDS, REGISTRY, SUB, T0, prompt, record, status, world, type Engine, type On } from './world'
+import { APP, BRIEF, GROUP, LIVE, PROJECT, RECORDS, REGISTRY, SUB, T0, prompt, record, row, starts, status, world, type Engine, type On } from './world'
 
 const OPEN_TOOL = 'mcp__ccd_window__open_session_in'
 const PANE = {
@@ -102,6 +102,26 @@ const isSaid = async (ui: Pick<Ui, 'findAll'>, text: string) => (await textsOf(u
 const svgOf = async (ui: Ui) => (await ui.find({ type: 'Svg' }))?.props as { source: string; alt: string } | undefined
 const nodesOf = async (ui: Ui) =>
   (await ui.findAll({ type: 'Button' })).filter(one => one.key?.startsWith('node:'))
+const dotsOf = async (ui: Ui) => ((await svgOf(ui))?.source.match(/class="dot"/g) ?? []).length
+const show = (at: At, isShown: boolean) => {
+  at.panes = at.panes.map(pane => ({ ...pane, isShown }))
+}
+/** Which surfaces the session draws on from now on. */
+const attach = (at: At, ...surfaces: RenderSurface[]) => void at.app.surfaces.splice(0, Infinity, ...surfaces)
+const subs = ($: Engine) => $.command.run({ command: 'subs', args: '' } as Parameters<typeof $.command.run>[0])
+/** This session runs /clear; the app and the disk know nothing of its new conversation yet. */
+async function clear($: Engine, at: At) {
+  at.session.id = 'conversation-2'
+  await $.classic.SessionStart({ source: 'clear' })
+  await at.clock.advance(1_000)
+}
+/** What the followers do in a minute: looks at the panes, reads for the diagram, reads for the list. */
+async function minuteOf(at: At) {
+  at.paneChecks = 0
+  at.fsCalls.length = 0
+  await at.clock.advance(60_000)
+  return { looks: at.paneChecks, liveReads: at.fsCalls.filter(one => one === `list ${LIVE}`).length }
+}
 const NO_OPEN = (name: string) => `Couldn't open it from here. Pick "${name}" in the sidebar.`
 
 test('the group shows as a diagram, in words too, with a count and the motion switch', async ($, on) => {
@@ -149,6 +169,39 @@ test('each node has a button over it, named, that reaches its right and bottom e
     label: 'auth-service: Needs your OK',
     plain: true,
   })
+  await ui.unmount()
+})
+
+test('the drawing has its known width, and its height follows', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  for (const [bodyColumns, width] of [[60, 420], [40, 320]] as const) {
+    await ui.redraw({ ...PANE.props, bodyColumns })
+    const { source, ...size } = (await ui.find({ type: 'Svg' }))?.props as { source: string; width?: number; height?: number }
+    expect(source).toContain(`viewBox="0 0 ${width} `)
+    expect([size.width, size.height]).toEqual([width, undefined])
+  }
+  await ui.unmount()
+})
+
+test('a node keeps its button after a /clear, of a sub-session and of this session', async ($, on) => {
+  const solo = sub('solo')
+  const at = masterWorld(on, [solo])
+  const ui = await shown($, at)
+  const keys = async () => (await nodesOf(ui)).map(one => one.key).sort()
+  expect(await keys()).toEqual(['node:conversation-1', 'node:solo'])
+  const source = (await svgOf(ui))?.source
+
+  at.app.publish({ ...solo, id: 'solo-2' })
+  await at.clock.advance(1_000)
+  expect(await keys()).toEqual(['node:conversation-1', 'node:solo-2'])
+  // It looks the same, so it is not drawn anew.
+  expect((await svgOf(ui))?.source).toBe(source)
+
+  await clear($, at)
+  expect(await keys()).toEqual(['node:conversation-2', 'node:solo-2'])
+  await ui.press({ key: 'node:solo-2' })
+  expect(await isSaid(ui, 'solo')).toBe(true)
   await ui.unmount()
 })
 
@@ -461,26 +514,72 @@ test('the drawing is made anew only for a change that shows', async ($, on) => {
   await ui.unmount()
 })
 
-test('a message sets off one dot, which is not drawn again after the details', async ($, on) => {
+test('a run of dots is drawn, and once the last is over one drawing without them', async ($, on) => {
   const at = masterWorld(on)
   const ui = await shown($, at)
-  const dots = async () => ((await svgOf(ui))?.source.match(/class="dot"/g) ?? []).length
-  expect(await dots()).toBe(0)
-
-  at.app.publish({ ...API, messages: [sent(at.clock.now(), appOf('infra'))] })
+  const messages = [sent(at.clock.now(), appOf('infra'))]
+  at.app.publish({ ...API, messages })
   await at.clock.advance(500)
-  expect(await dots()).toBe(1)
-  const gliding = (await svgOf(ui))?.source
-  // It ends by itself.
-  await at.clock.advance(5_000)
-  await ui.redraw({ ...PANE.props, isFocused: true })
-  expect((await svgOf(ui))?.source).toBe(gliding)
+  expect(await dotsOf(ui)).toBe(1)
 
-  await ui.press({ key: 'node:infra' })
-  await ui.press({ key: 'back' })
-  expect(await dots()).toBe(0)
+  messages.push(sent(at.clock.now(), appOf('web-app')))
+  at.app.publish({ ...API, messages })
+  await at.clock.advance(500)
+  const both = (await svgOf(ui))?.source
+  expect(await dotsOf(ui)).toBe(2)
+  // The first is over: no drawing for it alone.
+  await at.clock.advance(900)
+  await ui.redraw({ ...PANE.props, isFocused: true })
+  expect((await svgOf(ui))?.source).toBe(both)
+
+  await at.clock.advance(600)
+  const after = (await svgOf(ui))?.source
+  expect(await dotsOf(ui)).toBe(0)
+  expect(after).toContain('class="pulse"')
+  await at.clock.advance(60_000)
+  await ui.redraw({ ...PANE.props, isFocused: false })
+  expect((await svgOf(ui))?.source).toBe(after)
   await ui.unmount()
 })
+
+test('a dot does not run again after the details', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  at.app.publish({ ...API, messages: [sent(at.clock.now(), appOf('infra'))] })
+  await at.clock.advance(500)
+  await ui.press({ key: 'node:infra' })
+  await at.clock.advance(5_000)
+  await ui.press({ key: 'back' })
+  expect(await dotsOf(ui)).toBe(0)
+  await ui.unmount()
+})
+
+for (const isAskedAnew of [true, false]) {
+  const how = isAskedAnew ? 'by its first drawing' : 'by the next look, where the app asks for no drawing'
+  test(`a dot from before the pane was hidden is gone when it is shown again, ${how}`, async ($, on) => {
+    const at = masterWorld(on)
+    let ui = await shown($, at)
+    at.app.publish({ ...API, messages: [sent(at.clock.now(), appOf('infra'))] })
+    await at.clock.advance(500)
+    const gliding = (await svgOf(ui))?.source
+    expect(await dotsOf(ui)).toBe(1)
+
+    show(at, false)
+    await at.clock.advance(isAskedAnew ? 30 * 60_000 : 20_000)
+    // Nothing is done for a pane that nobody sees.
+    expect((await svgOf(ui))?.source).toBe(gliding)
+
+    if (isAskedAnew) {
+      await ui.unmount()
+      ui = await mount($)
+    } else {
+      show(at, true)
+      await at.clock.advance(500)
+    }
+    expect(await dotsOf(ui)).toBe(0)
+    await ui.unmount()
+  })
+}
 
 test('one watcher follows the group, and none once the pane is closed', async ($, on) => {
   const at = masterWorld(on)
@@ -540,3 +639,114 @@ for (const surface of ['terminal', 'vscode', 'mobile'] as const) {
     await ui.unmount()
   })
 }
+
+test('/subs right after a /clear keeps the diagram and its one follower', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  await clear($, at)
+  await subs($)
+  await at.clock.advance(1_000)
+  expect(await ui.find({ type: 'Svg' })).toBeDefined()
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
+  await ui.unmount()
+})
+
+test('/subs right after a /clear keeps the list of the group in a terminal', async ($, on) => {
+  const at = masterWorld(on, SIX, ['terminal'])
+  await start($)
+  await at.clock.advance(1_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const heading = async () => (await ui.find({ type: 'Text', text: /^Sub-sessions · / }))?.text
+  const before = await heading()
+  expect(before).toBeDefined()
+  await clear($, at)
+  await subs($)
+  await at.clock.advance(1_000)
+  expect(await heading()).toBe(before)
+  await ui.unmount()
+})
+
+test('the diagram and the list are each followed while a surface draws them', async ($, on) => {
+  const at = masterWorld(on)
+  at.put(`${PROJECT}/conversation-1.jsonl`, prompt('Coordinate') + starts(APP))
+  const ui = await shown($, at)
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
+
+  // The desktop app leaves, a terminal stays: its list goes on.
+  attach(at, 'terminal')
+  await at.clock.advance(1_000)
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 0 })
+  const terminal = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await terminal.find({ type: 'Text', text: /late-sub/ })).toBe(undefined)
+  at.put(`${PROJECT}/late.jsonl`, `${BRIEF.replaceAll(GROUP, APP)}${row({ type: 'custom-title', customTitle: 'late-sub' })}`)
+  await at.clock.advance(31_000)
+  expect(await terminal.find({ type: 'Text', text: /late-sub/ })).toBeDefined()
+  await subs($)
+  await at.clock.advance(1_000)
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 0 })
+
+  // Both are attached: both are followed.
+  attach(at, 'terminal', 'desktop')
+  await at.clock.advance(1_000)
+  expect(await minuteOf(at)).toEqual({ looks: 240, liveReads: 120 })
+  expect(await ui.find({ type: 'Svg' })).toBeDefined()
+
+  attach(at, 'desktop')
+  await at.clock.advance(1_000)
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
+  await terminal.unmount()
+  await ui.unmount()
+})
+
+test('a hidden pane has one follower too, which reads nothing', async ($, on) => {
+  const at = masterWorld(on)
+  at.isOpenedShown = false
+  await start($)
+  await at.clock.advance(1_000)
+  await subs($)
+  await subs($)
+  await at.clock.advance(1_000)
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 0 })
+  expect(at.fsCalls).toEqual([])
+})
+
+test('closing the pane goes back to the diagram; hiding it or a reload keeps the details', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  await ui.press({ key: 'node:billing-api' })
+  show(at, false)
+  await at.clock.advance(5_000)
+  show(at, true)
+  await at.clock.advance(1_000)
+  expect(await ui.find({ key: 'back' })).toBeDefined()
+  // What a reload runs.
+  await start($)
+  await at.clock.advance(1_000)
+  expect(await ui.find({ key: 'back' })).toBeDefined()
+  await ui.unmount()
+
+  at.panes = []
+  await at.clock.advance(1_000)
+  await subs($)
+  await at.clock.advance(1_000)
+  const again = await mount($)
+  expect(await again.find({ key: 'back' })).toBe(undefined)
+  expect(await again.find({ type: 'Svg' })).toBeDefined()
+  await again.unmount()
+})
+
+test('a long path loses its start, never its file name', async ($, on) => {
+  const deep = 'packages/billing/src/modules/invoices/documents/templates/printable/invoice-total.test.ts'
+  const name = `${'long-name-'.repeat(12)}end.ts`
+  const at = masterWorld(on, [sub('billing-api', { files: [file('src/total.ts'), file(deep), file(name)] })])
+  const ui = await shown($, at)
+  await ui.press({ key: 'node:billing-api' })
+  await ui.redraw({ ...PANE.props, bodyColumns: 44 })
+  const rows = (await textsOf(ui)).filter(one => one.startsWith('edit '))
+  expect(rows).toHaveLength(3)
+  expect(rows[0]).toBe('edit src/total.ts')
+  expect(rows[1]).toMatch(/^edit …\/(.+\/)?invoice-total\.test\.ts$/)
+  expect(rows[2]).toMatch(/^edit ….*end\.ts$/)
+  for (const one of rows) expect(one.length).toBeLessThanOrEqual(44)
+  await ui.unmount()
+})

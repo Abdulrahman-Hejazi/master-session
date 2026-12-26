@@ -30,7 +30,7 @@ import {
   toolVerdict,
   type Folders,
 } from './guard'
-import { drawsDiagram, followDiagram, hookPane, leaveDiagram } from './pane'
+import { drawnViews, followDiagram, forgetDetails, hookPane, isDiagramFollowed, leaveDiagram } from './pane'
 import { hookPublisher, roleChanged, startPublishing } from './publish'
 import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
 import { summaryText } from './summary'
@@ -82,8 +82,13 @@ async function readList($: EngineInterface) {
   const now = await $.clock.now()
   refreshedAt = now
   const found = await readSessions($, now)
-  if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
-  if (!same(await read($, me), found.me)) await update($, me, () => found.me)
+  const was = await read($, me)
+  // Right after a /clear the disk does not know this conversation yet, so it
+  // names no group: only the role check takes a session out of one.
+  if (found.me.role !== 'none' || was.role === 'none') {
+    if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
+    if (!same(was, found.me)) await update($, me, () => found.me)
+  }
   const nextAgents = await readAgents($, now)
   if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
   openOnce($, found.me.role)
@@ -91,23 +96,43 @@ async function readList($: EngineInterface) {
 
 let list: { stop: () => void } | undefined
 
-/**
- * Keeps what the pane draws fresh while it is shown, until it is closed: the
- * list, or in its place the diagram where that is drawn. All following starts here.
- */
-function followPane($: EngineInterface) {
-  list?.stop()
-  const following = whileShown(
+/** Keeps the list fresh while the pane is shown, once, until it is closed or `leaveList`. */
+function followList($: EngineInterface) {
+  list ??= whileShown(
     $,
     async () => {
-      if (await drawsDiagram($)) {
-        following.stop()
-        followDiagram($)
-      } else if ((await $.clock.now()) - refreshedAt >= REFRESH_MS) await refresh($)
+      if ((await $.clock.now()) - refreshedAt >= REFRESH_MS) await refresh($)
     },
-    () => following.stop(),
+    () => {
+      leaveList()
+      forgetDetails($)
+    },
+    () => chooseFollowers($),
   )
-  list = following
+}
+
+function leaveList() {
+  list?.stop()
+  list = undefined
+}
+
+/**
+ * The list and the diagram are each followed while an attached surface draws
+ * them. Every look at an open pane chooses again; a closed one has no follower.
+ */
+async function chooseFollowers($: EngineInterface) {
+  const { isDiagram, isList } = await drawnViews($)
+  if (list === undefined && !isDiagramFollowed()) return
+  if (isDiagram) followDiagram($, () => chooseFollowers($))
+  else leaveDiagram($)
+  if (isList) followList($)
+  else leaveList()
+}
+
+/** All following starts here: the first look finds out whether the pane is open, and which view is drawn. */
+function followPane($: EngineInterface) {
+  leaveList()
+  followList($)
 }
 
 function openPane($: EngineInterface, role: Role) {
@@ -132,9 +157,11 @@ async function roleChecked($: EngineInterface, now: Me) {
   if (isToOpen(now.role)) await refresh($).catch(() => undefined)
   const was = await read($, me)
   if (!same(was, now)) await update($, me, () => now)
-  // A pane that is shown reads its list again at its next look.
-  if (was.role !== now.role) refreshedAt = -Infinity
-  if (now.role === 'none' && leaveDiagram($)) followPane($)
+  if (was.role !== now.role) {
+    // A pane that is shown reads its list again at its next look.
+    refreshedAt = -Infinity
+    await chooseFollowers($)
+  }
   openOnce($, now.role)
 }
 

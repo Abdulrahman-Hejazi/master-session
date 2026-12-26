@@ -5,7 +5,7 @@ import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, On } from 'claude-code'
 
 import type { Group, LiveAgent, LiveState, LiveStatus, StepStatus, WorkView } from '../types'
-import { drawDiagram, type Placed, type Scene } from './diagram'
+import { GLIDE_MS, drawDiagram, type Placed, type Scene } from './diagram'
 import { stateText } from './live'
 import { STATE_COLOR, byAttention, overview, queuedLabel, stateLabel, stateOf } from './look'
 import { firstLine, foldersOf, progressOf, stepsOf } from './parse'
@@ -36,8 +36,10 @@ const STEP_MARK: Record<StepStatus, string> = { completed: '✓', in_progress: '
 const OPEN_TOOL = 'mcp__ccd_window__open_session_in'
 /** The app may ask the person first; silent for longer, it is taken not to answer. */
 const ANSWER_MS = 30_000
+/** The app draws a dot a little after it set off. */
+const DOT_MARGIN_MS = 250
 
-/** The drawing's width in its own units, which are pixels where there is room: hooks cannot learn a pane's pixels. */
+/** The drawing's width in pixels, chosen by the pane's columns: hooks cannot learn its pixels. */
 const NARROW = 320
 const WIDE = 420
 /** From this many columns on, the wide drawing fits. */
@@ -55,32 +57,74 @@ const LESS_MOTION = 'less-motion'
 
 let diagram: { stop: () => void } | undefined
 
-/** Whether the pane shows the diagram: in a group, in the desktop app. */
-export async function drawsDiagram($: EngineInterface): Promise<boolean> {
+/**
+ * Which of the two views the attached surfaces draw. With none attached it is
+ * the list, whose follower then finds out when one comes.
+ */
+export async function drawnViews($: EngineInterface): Promise<{ isDiagram: boolean; isList: boolean }> {
   const surfaces: readonly string[] = await $.session.surfaces().catch(() => [])
+  const isDiagram = surfaces.includes('desktop') && (await read($, me)).role !== 'none'
 
-  return surfaces.includes('desktop') && (await read($, me)).role !== 'none'
+  return { isDiagram, isList: !isDiagram || surfaces.some(one => one !== 'desktop') }
 }
 
+export const isDiagramFollowed = () => diagram !== undefined
+
 /** Follows the group for the diagram and the details, once, until the pane is closed or `leaveDiagram`. */
-export function followDiagram($: EngineInterface) {
+export function followDiagram($: EngineInterface, whenOpen: () => Promise<void>) {
   diagram ??= watchGroup(
     $,
     (now, settings) => void show($, now, settings).catch(() => undefined),
-    () => void leaveDiagram($),
+    () => {
+      leaveDiagram($)
+      forgetDetails($)
+    },
+    async isShown => {
+      if (isShown) await endDots($)
+      else keepDots()
+      await whenOpen()
+    },
   )
 }
 
-/** Stops following, and answers whether it did follow. */
-export function leaveDiagram($: EngineInterface): boolean {
-  if (diagram === undefined) return false
+export function leaveDiagram($: EngineInterface) {
+  if (diagram === undefined) return
   diagram.stop()
   diagram = undefined
   drawn = undefined
+  keepDots()
+  dotsEndAt = null
   // What it showed is old by the time the pane opens again.
   void update($, group, () => null).catch(() => undefined)
+}
 
-  return true
+/** A pane that was closed opens on the diagram again. */
+export function forgetDetails($: EngineInterface) {
+  void update($, opened, () => null).catch(() => undefined)
+}
+
+/** When the last dot on show is over, and the timer for that: only while the pane is shown. */
+let dotsEndAt: number | null = null
+let dotsEnd: { cancel: () => void } | undefined
+
+/**
+ * Has the group drawn once more without its dots when the last of them is over.
+ * A dot left in the drawing would run again each time the pane is shown.
+ */
+async function endDots($: EngineInterface) {
+  const now = await $.clock.now()
+  if (dotsEndAt === null || dotsEnd !== undefined) return
+  dotsEnd = $.clock.after(Math.max(0, dotsEndAt - now), () => {
+    dotsEnd = undefined
+    dotsEndAt = null
+    void update($, group, was => was && { ...was, dots: [] }).catch(() => undefined)
+  })
+}
+
+/** Leaves the dots as they are until the pane is shown again. */
+function keepDots() {
+  dotsEnd?.cancel()
+  dotsEnd = undefined
 }
 
 /** How a session is remembered while its details are open: a /clear changes its id, and names repeat. */
@@ -94,7 +138,10 @@ async function show($: EngineInterface, now: Group, settings: Settings) {
     await update($, motion, was => ({ ...was, isOn: settings.motion }))
   }
   if (diagram === undefined) return
+  keepDots()
+  dotsEndAt = now.dots.length > 0 ? Math.max(...now.dots.map(dot => dot.at)) + GLIDE_MS + DOT_MARGIN_MS : null
   await update($, group, () => now)
+  await endDots($)
   // One that is gone does not open again by itself; one whose app id is known by now goes by that.
   const follow = (key: string | null) => {
     const status = sessionAt(now, key)
@@ -151,21 +198,24 @@ type Table = Elements['desktop']
 type Drawing = ReturnType<typeof drawDiagram>
 
 /** What is on show: the drawing without its dots and its clock, to tell a change by, and the dots in it. */
-let drawn: { still: string; dots: string[]; drawing: Drawing } | undefined
+let drawn: { still: string; dots: string[]; source: string } | undefined
 
 /**
- * The drawing on show, or a new one when something in it changed. A new source
- * starts its animations over, and a dot that is over ends by itself.
+ * The drawing on show, or a new one when something in it changed or its last
+ * dot is over. A new source starts its animations over.
  */
 function drawingOf(scene: Scene): Drawing {
-  const { source, alt } = drawDiagram({ ...scene, dots: [], now: 0 })
+  // The layout is always this one: it holds the ids, which a /clear changes while the drawing stays.
+  const { source, alt, layout } = drawDiagram({ ...scene, dots: [], now: 0 })
   const still = source + alt
-  const dots = scene.dots.map(dot => JSON.stringify(dot))
-  if (drawn === undefined || drawn.still !== still || dots.some(dot => !drawn?.dots.includes(dot))) {
-    drawn = { still, dots, drawing: drawDiagram(scene) }
-  }
+  const dots = scene.dots.filter(dot => scene.now - dot.at < GLIDE_MS).map(dot => JSON.stringify(dot))
+  const isOnShow =
+    drawn?.still === still &&
+    dots.every(dot => drawn?.dots.includes(dot)) &&
+    (dots.length > 0 || drawn.dots.length === 0)
+  if (drawn === undefined || !isOnShow) drawn = { still, dots, source: drawDiagram(scene).source }
 
-  return drawn.drawing
+  return { source: drawn.source, alt, layout }
 }
 
 const COUNTED: LiveState[] = ['working', 'waiting', 'idle']
@@ -243,9 +293,10 @@ async function groupView($: EngineInterface, table: Table, now: Group, columns: 
         <Text dimColor>{countLine(now.others)}</Text>
         <Client key={LESS_MOTION} module="./motion.tsx" width={1} height={1} />
       </Box>
-      {/* As wide as the drawing, which is all that is in it: the spots are measured against it. */}
+      {/* The drawing is all that is in it: the spots are measured against it. No
+          height, so a drawing the app makes narrower keeps its shape. */}
       <Box mono flexDirection="column" alignSelf="center">
-        <Svg source={source} alt={alt} isInteractive />
+        <Svg source={source} alt={alt} width={layout.width} isInteractive />
         {nodes.map(spot)}
       </Box>
       <Text dimColor wrap="wrap">Click a session to see its details.</Text>
@@ -275,7 +326,17 @@ function earlierText(finished: string[]): string {
   return `Done earlier: ${named}${more > 0 ? ` and ${more} more` : ''}`
 }
 
-async function detailsView($: EngineInterface, table: Table, now: Group, status: LiveStatus) {
+/** A row's room for a path in `columns`: a longer one loses its start, at a folder where it can. */
+function fitPath(path: string, columns: number): string {
+  const letters = [...path]
+  if (letters.length <= columns) return path
+  const tail = letters.slice(1 - Math.max(2, columns)).join('')
+  const folder = tail.indexOf('/')
+
+  return `…${folder === -1 ? tail : tail.slice(folder)}`
+}
+
+async function detailsView($: EngineInterface, table: Table, now: Group, status: LiveStatus, columns: number) {
   const { Box, Text, Button, Progress } = table
   // The diagram that comes back is a new one: no dot of this one may run again.
   drawn = undefined
@@ -339,7 +400,9 @@ async function detailsView($: EngineInterface, table: Table, now: Group, status:
         {head('Files', folders.length > 0 ? `in ${folders.join(', ')}` : '')}
         {status.files.length === 0 && <Text dimColor>None touched yet</Text>}
         {status.files.map((one, index) => (
-          <Text key={`file-${index}`} dimColor wrap="truncate-start">{`${one.action} ${one.path}`}</Text>
+          <Text key={`file-${index}`} dimColor wrap="truncate-end">
+            {`${one.action} ${fitPath(one.path, columns - one.action.length - 1)}`}
+          </Text>
         ))}
       </Box>
       <Box flexDirection="column">
@@ -394,7 +457,9 @@ export function hookPane(on: On): void {
       if (now === null || now.me.role === 'none') return <Text dimColor>Reading the group…</Text>
       const status = sessionAt(now, await read($, opened))
 
-      return status ? detailsView($, desktop, now, status) : groupView($, desktop, now, e.props.bodyColumns)
+      const columns = e.props.bodyColumns
+
+      return status ? detailsView($, desktop, now, status, columns) : groupView($, desktop, now, columns)
     }
 
     const table = $.ui.resolve(e)
