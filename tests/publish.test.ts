@@ -575,6 +575,76 @@ test('a session writes which group it was started into, also once it starts othe
   expect(at.last()).toMatchObject({ id: 'conversation-2', appId: APP, role: 'master', startedIn: GROUP })
 })
 
+/** A session in its second conversation, where it started a helper; the first, a day older, began with `first`. */
+const cleared = (first: string | null, second = 'Next') => ({
+  ...(first === null ? {} : { [`${PROJECT}/conversation-0.jsonl`]: first }),
+  [`${PROJECT}/conversation-1.jsonl`]: prompt(second) + starts(APP),
+  [`${RECORDS}/${APP}.json`]: record(['conversation-0', 'conversation-1'], 'web-app'),
+})
+
+test('after a reload a session still knows the brief of its first conversation, over a day old', async ($, on) => {
+  const { [`${PROJECT}/conversation-0.jsonl`]: first = '', ...rest } = cleared(BRIEF)
+  const at = world(on, { files: rest })
+  at.disk.set(`${PROJECT}/conversation-0.jsonl`, { text: first, mtimeMs: at.clock.now() - 25 * HOUR })
+  await open($, at)
+  await endTurn($)
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ id: 'conversation-1', role: 'master', startedIn: GROUP })
+
+  for (let n = 0; n < 2; n += 1) {
+    await $.command.run({ command: 'subs', args: '' } as Parameters<typeof $.command.run>[0])
+    await at.clock.advance(1_000)
+  }
+  expect(at.fsCalls.filter(call => call === `read ${PROJECT}/conversation-0.jsonl`)).toHaveLength(1)
+
+  // What was known stays when that conversation goes.
+  at.disk.delete(`${PROJECT}/conversation-0.jsonl`)
+  await call($, 'mcp__ccd_session__start_session', { title: 'other', prompt: 'Go' })
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ role: 'master', startedIn: GROUP })
+})
+
+test('a session whose first conversation is gone leaves out who started it', async ($, on) => {
+  const at = world(on, { files: cleared(null) })
+  await open($, at)
+  await endTurn($)
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ id: 'conversation-1', role: 'master' })
+  expect('startedIn' in at.last()).toBe(false)
+})
+
+test('a report that opens a later conversation is not a brief', async ($, on) => {
+  const report = `<cross-session-message from="${PEER}" from-name="web-app">\nDone\n</cross-session-message>`
+  const at = world(on, { files: cleared(prompt('Coordinate'), report) })
+  await open($, at)
+  await endTurn($)
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ role: 'master', startedIn: null, groups: [APP] })
+
+  // Nor while the app does not list that conversation yet.
+  at.session.id = 'conversation-2'
+  at.put(REGISTRY, 'conversation-2\n')
+  at.put(`${PROJECT}/conversation-2.jsonl`, prompt(report))
+  await $.classic.SessionStart({ source: 'clear' })
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ id: 'conversation-2', role: 'master', startedIn: null })
+})
+
+test('a session the app does not list leaves out who started it, unless its own prompt says', async ($, on) => {
+  const own = `${PROJECT}/conversation-1.jsonl`
+  const at = world(on, { files: { [own]: prompt('Coordinate'), [REGISTRY]: 'conversation-1\n' } })
+  await open($, at)
+  await endTurn($)
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ role: 'master' })
+  expect('startedIn' in at.last()).toBe(false)
+
+  at.put(own, BRIEF + starts(GROUP))
+  await call($, 'mcp__ccd_session__start_session', { title: 'billing-api', prompt: 'Go' })
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ role: 'master', startedIn: GROUP })
+})
+
 test('a session nobody started says so', async ($, on) => {
   const at = world(on, { files: { [MASTER_FILE]: starts(GROUP), [`${RECORDS}/${GROUP}.json`]: record(['master-conversation'], 'platform') } })
   at.session.id = 'master-conversation'

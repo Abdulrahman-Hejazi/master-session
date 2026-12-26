@@ -565,6 +565,66 @@ test('the middle is the same with and without status files', async (_, on) => {
   expect(await middles()).toEqual([undefined, undefined])
 })
 
+const START_HELPER = says('mcp__ccd_session__start_session', { title: 'helper', prompt: 'Help' })
+const startsWeb = says('mcp__ccd_session__start_session', { title: 'web-app', prompt: 'Go' })
+const report = (from: string) => prompt(`<cross-session-message from="${from}" from-name="web-app">\nDone\n</cross-session-message>`)
+
+/** Its first prompt was the brief, 25 h ago; since a /clear it has read the group's notes and started a helper. */
+function withClearedSibling(at: Host) {
+  at.list(APP, [OWN], 'billing-api')
+  at.list(MASTER, ['master'], 'platform')
+  at.list(PEER, ['web-1', 'web-2'], 'web-app')
+  at.transcript(OWN, BRIEF + working)
+  at.transcript('master', starts(GROUP) + startsWeb, at.clock.now() - HOUR)
+  at.transcript('web-1', BRIEF + ends, at.clock.now() - 25 * HOUR)
+  at.transcript('web-2', prompt('Next') + says('Read', { file_path: `C:/notes/side-session-notes/${GROUP}/a.md` }) + START_HELPER)
+}
+
+const middlesOf = async ($: EngineInterface, at: Host) => {
+  const both = []
+  for (const useFiles of [true, false]) both.push((await readGroup($, at.clock.now(), { useFiles })).center?.title)
+  return both
+}
+
+test('a sibling whose brief is over a day old does not become the middle', async (_, on) => {
+  const { $, at } = host(on)
+  withClearedSibling(at)
+  expect(await middlesOf($, at)).toEqual(['platform', 'platform'])
+  const web = (await everyGroup($, at)).others.find(one => one.appId === PEER)
+  expect(web).toMatchObject({ id: 'web-2', startedIn: GROUP })
+
+  at.list(MASTER, ['master'], 'platform', true)
+  expect(await middlesOf($, at)).toEqual([undefined, undefined])
+})
+
+test('a sibling whose first conversation is gone goes by the names masters gave, an archived one\'s too', async (_, on) => {
+  const { $, at } = host(on)
+  withClearedSibling(at)
+  at.disk.remove(`${at.transcripts}/web-1.jsonl`)
+  expect(await middlesOf($, at)).toEqual(['platform', 'platform'])
+  const web = (await everyGroup($, at)).others.find(one => one.appId === PEER)
+  expect(web).toMatchObject({ id: 'web-2', startedIn: undefined })
+
+  at.list(MASTER, ['master'], 'platform', true)
+  expect(await middlesOf($, at)).toEqual([undefined, undefined])
+})
+
+test('a brief that cannot be read just now is not taken for none, and is read once when it can', async (_, on) => {
+  const { $, at } = host(on)
+  withClearedSibling(at)
+  const head = `read ${at.transcripts}/web-1.jsonl`
+  const web = (group: Group | undefined) => group?.others.find(one => one.appId === PEER)
+  at.fails = call => call === head
+  const { groups, first, stop } = await watch($, at)
+  expect(web(first)).toMatchObject({ startedIn: undefined })
+
+  at.fails = () => false
+  await at.clock.advance(120_000)
+  expect(web(groups[groups.length - 1])).toMatchObject({ startedIn: GROUP })
+  expect(at.calls.filter(call => call === head)).toHaveLength(1)
+  stop()
+})
+
 test('a session outside any group has nobody around it', async (_, on) => {
   const { $, at } = host(on)
   at.publish({ id: 'web', title: 'web-app' })
@@ -617,6 +677,70 @@ test('a sub-session that started others is left out like the rest, and its own m
   const group = await everyGroup($, at)
   expect(group.center?.title).toBe('web-app')
   expect(titles(group)).toEqual(['platform'])
+})
+
+/** This session, which started a helper, and its own master, quiet for three days. */
+function underQuietMaster(at: Host, me: Partial<LiveStatus>, master: Partial<LiveStatus>) {
+  at.publish({ id: OWN, role: 'master', title: 'web-app', startedTitles: ['helper'], startedIn: GROUP, ...me })
+  at.publish({ id: 'master', appId: MASTER, role: 'master', title: 'platform', at: at.clock.now() - 3 * DAY, ...master })
+}
+
+test('a sub-session that started others keeps its master, though that one seems started by it', async (_, on) => {
+  const { $, at } = host(on)
+  underQuietMaster(at, { groups: [GROUP, PEER] }, { startedIn: PEER })
+  expect(titles(await everyGroup($, at))).toEqual(['platform'])
+})
+
+test('a sub-session that started others keeps its master, though it read the notes that one was started with', async (_, on) => {
+  const { $, at } = host(on)
+  const ROOT = 'local_00000000-0000-4000-8000-00000000000d'
+  underQuietMaster(at, { groups: [GROUP, PEER, ROOT] }, { groups: [ROOT, GROUP], startedIn: ROOT })
+  for (let n = 1; n <= 12; n += 1) {
+    at.publish({ id: `s${n}`, appId: `local_${n}`, title: `s${n}`, groups: [PEER], startedIn: PEER })
+  }
+  const group = await everyGroup($, at)
+  expect(group.others).toHaveLength(12)
+  expect(titles(group)).toContain('platform')
+})
+
+test('a report that opens a later conversation of the master is not its brief', async (_, on) => {
+  const { $, at } = host(on)
+  at.list(PEER, [OWN], 'web-app')
+  at.list(MASTER, ['master-1', 'master-2'], 'platform')
+  at.transcript(OWN, BRIEF + START_HELPER)
+  at.transcript('master-1', prompt('Coordinate') + starts(GROUP), at.clock.now() - 4 * DAY)
+  at.transcript('master-2', report(PEER) + ends, at.clock.now() - 3 * DAY)
+  for (const useFiles of [true, false]) {
+    const group = await readGroup($, at.clock.now(), { useFiles })
+    expect(group.center?.id).toBe(OWN)
+    expect(group.others).toMatchObject([{ id: 'master-2', title: 'platform', startedIn: null }])
+  }
+})
+
+test('the heads of old conversations are not read again while they stay the same', async (_, on) => {
+  const { $, at } = host(on)
+  withClearedSibling(at)
+  at.list(MASTER, ['master-1', 'master'], 'platform')
+  at.transcript('master-1', prompt('Coordinate') + ends, at.clock.now() - 3 * DAY)
+  const { stop } = await watch($, at)
+  await at.clock.advance(60_000)
+  expect(at.calls.filter(call => /^read .*(web|master)-1/.test(call))).toEqual([])
+  stop()
+})
+
+test('a sub-session is no master of its own, though its brief is gone and its notes were read', async (_, on) => {
+  const { $, at } = host(on)
+  at.publish({ id: OWN, appId: MASTER, role: 'master', groups: [GROUP, PEER], title: 'platform', startedTitles: ['web-app'], startedIn: null })
+  at.publish({ id: 'web', role: 'master', groups: [GROUP, PEER], title: 'web-app', at: at.clock.now() - 3 * DAY })
+  expect(titles(await everyGroup($, at))).toEqual([])
+})
+
+test('a master that started a session under its own name was not started by itself', async (_, on) => {
+  const { $, at } = host(on)
+  const OTHER = 'local_00000000-0000-4000-8000-00000000000d'
+  at.publish({ id: OWN, appId: APP, title: 'billing-api', startedIn: GROUP })
+  at.publish({ id: 'other', appId: OTHER, role: 'master', groups: [GROUP, OTHER], title: 'other', startedTitles: ['other'] })
+  expect((await everyGroup($, at)).center?.title).toBe('other')
 })
 
 test('a master quiet for days, whose status file was cleaned up, is still the middle', async (_, on) => {

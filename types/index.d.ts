@@ -62,7 +62,7 @@ export type LiveStatus = {
   appId: string
   role: Role
   groups: string[]
-  /** The group its brief named, or null when nobody started it. Files of an earlier version leave it out. */
+  /** The group its brief named, or null when nobody started it. Left out when not known, and by an earlier version. */
   startedIn?: string | null
   startedTitles: string[]
   title: string

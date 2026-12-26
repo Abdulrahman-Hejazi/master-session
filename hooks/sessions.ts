@@ -47,8 +47,8 @@ const agentWork = atom({ plugin: 'master-session', key: 'agentWork' } as const, 
 })
 
 // Caches by transcript path. A reload empties them, which costs one re-read.
-/** The group a transcript's first prompt names: fixed once written. */
-const heads = new Map<string, string | null>()
+/** The group a transcript's first prompt names: fixed once written. `size` is the file's when it was read. */
+const heads = new Map<string, { size: number; group: string | null }>()
 /** Parsed tails, kept while the file's size is unchanged. */
 const tails = new Map<string, { size: number; parsed: Parsed }>()
 /** Whole-file scans, read on a few megabytes a refresh until caught up. */
@@ -227,14 +227,17 @@ async function listTranscripts($: EngineInterface, root: string) {
   return found.sort((a, b) => b.mtime - a.mtime)
 }
 
-async function headGroup($: EngineInterface, file: Transcript): Promise<string | null> {
-  if (heads.has(file.path)) return heads.get(file.path) ?? null
+/** Null when the transcript's head names no group, undefined when it can't be read. */
+async function headGroup($: EngineInterface, file: Transcript): Promise<string | null | undefined> {
+  const kept = heads.get(file.path)
+  // A young transcript may not hold its brief yet: read it again once it has grown.
+  if (kept && (kept.group !== null || kept.size >= HEAD_BYTES || kept.size === file.size)) return kept.group
   const text = await $.fs
     .read(file.path, { offset: 0, length: Math.min(file.size, HEAD_BYTES) })
-    .catch(() => '')
+    .catch(() => undefined)
+  if (text === undefined) return undefined
   const group = groupOfHead(text)
-  // A young transcript may not hold its brief yet: decide once it has.
-  if (group !== null || file.size >= HEAD_BYTES) heads.set(file.path, group)
+  heads.set(file.path, { size: file.size, group })
 
   return group
 }
@@ -350,11 +353,26 @@ async function lookAround($: EngineInterface, now: number, isOwnKept = false) {
       .filter((file): file is Transcript => file !== undefined)
       .sort((a, b) => b.mtime - a.mtime)
   const isRegistered = (id: string) => (app.siblingsOf.get(id) ?? [id]).some(one => registry.has(one))
-  /** The group the app session's brief names: the brief is in its first conversation. */
+  const listedById = new Map(listed.map(file => [file.id, file]))
+  /**
+   * The group the app session was started into: its brief opens its first
+   * conversation, however old. Null when that one holds no brief, undefined
+   * when it is gone, or not known to be the first.
+   */
+  const startedInOf = async (file: Transcript): Promise<string | null | undefined> => {
+    const [firstId] = app.siblingsOf.get(file.id) ?? []
+    const first = firstId === undefined ? file : listedById.get(firstId)
+    const group = first && (await headGroup($, first))
+
+    return firstId === undefined ? (group ?? undefined) : group
+  }
+  /** The group the app session belongs to: with its first conversation gone, a later one may name it. */
   const groupOf = async (file: Transcript) => {
+    const startedIn = await startedInOf(file)
+    if (startedIn !== undefined) return startedIn
     for (const one of [file, ...siblings(file.id)]) {
       const group = await headGroup($, one)
-      if (group !== null) return group
+      if (group) return group
     }
     return null
   }
@@ -384,7 +402,7 @@ async function lookAround($: EngineInterface, now: number, isOwnKept = false) {
 
   return {
     ownId, own, ownGroup, ownScan, role, groups,
-    listed, all, others, app, byId, siblings, isRegistered, groupOf, scanAll,
+    listed, all, others, app, byId, siblings, isRegistered, startedInOf, groupOf, scanAll,
   }
 }
 type Around = Awaited<ReturnType<typeof lookAround>>
@@ -435,19 +453,19 @@ async function groupMembers($: EngineInterface, around: Around, known: readonly 
 }
 
 /** What a session is in its group: enough to tell who else is in it. */
-export type Self = Me & { startedIn: string | null; startedTitles: string[]; title: string; appId: string }
+export type Self = Me & { startedIn?: string | null; startedTitles: string[]; title: string; appId: string }
 
 async function selfOf($: EngineInterface, around: Around, groups: Set<string>): Promise<Self> {
-  const { role, ownId, own, ownGroup, ownScan, app } = around
+  const { role, ownId, own, ownScan, app, startedInOf } = around
   const { appId = '', title = '' } = app.nameOf.get(ownId) ?? {}
-  if (role === 'none') return { role, groups: [], startedIn: null, startedTitles: [], title, appId }
+  if (role === 'none') return { role, groups: [], startedTitles: [], title, appId }
   // The app names a group after the session that starts it.
   if (role === 'master' && appId !== '') groups.add(appId)
 
   return {
     role,
     groups: [...groups],
-    startedIn: ownGroup,
+    startedIn: own && (await startedInOf(own)),
     startedTitles: [...(ownScan?.titles ?? [])],
     title: title || (own && (await tailOf($, own)).title) || '',
     appId,
@@ -499,7 +517,7 @@ async function viewsOf($: EngineInterface, around: Around, members: Member[], no
 /** Works out this session's role and group, then the sessions to show. */
 export async function readSessions($: EngineInterface, now: number) {
   const around = await lookAround($, now)
-  const { role, all, others, isRegistered, groupOf } = around
+  const { role, listed, all, others, isRegistered, groupOf } = around
   const { groups, members } = await groupMembers($, around)
   if (role === 'none') {
     for (const file of others) {
@@ -511,19 +529,26 @@ export async function readSessions($: EngineInterface, now: number) {
 
   const views = (await viewsOf($, around, members, now)).map(one => one.view)
 
-  const live = new Set(all.map(file => file.path))
-  for (const cache of [heads, tails, scans]) {
+  const forget = (cache: Map<string, unknown>, files: Transcript[]) => {
+    const live = new Set(files.map(file => file.path))
     for (const path of cache.keys()) if (!live.has(path)) cache.delete(path)
   }
+  // A brief counts however old it is.
+  forget(heads, listed)
+  forget(tails, all)
+  forget(scans, all)
 
   return { views, me: { role, groups: [...groups] } satisfies Me }
 }
 
 /**
  * A session of the group with no status file: what its transcript shows, the
- * group its brief names, and when it last changed.
+ * group it was started into where that is known, and when it last changed.
  */
-export type Unpublished = { view: WorkView; appId: string; startedIn: string | null; activeAt: number }
+export type Unpublished = { view: WorkView; appId: string; startedIn?: string | null; activeAt: number }
+
+/** The titles a session started others with, as far as its transcripts were read. */
+export type Started = { appId: string; id: string; titles: string[] }
 
 /**
  * This session, and those of its group that are not among `published`, the
@@ -533,7 +558,7 @@ export async function readUnpublished(
   $: EngineInterface,
   now: number,
   published: readonly LiveStatus[],
-): Promise<{ self: Self; app: AppSessions; sessions: Unpublished[] }> {
+): Promise<{ self: Self; app: AppSessions; sessions: Unpublished[]; started: Started[] }> {
   const around = await lookAround($, now, true)
   const { ownId, own, app, listed } = around
   const appIdOf = (id: string) => app.nameOf.get(id)?.appId ?? ''
@@ -546,7 +571,7 @@ export async function readUnpublished(
   // This session's own file can know more than its transcript: a /clear leaves the brief behind.
   const mine = statusOf(ownId)
   const role = mine?.role ?? around.role
-  if (role === 'none') return { self: await selfOf($, around, new Set()), app, sessions: [] }
+  if (role === 'none') return { self: await selfOf($, around, new Set()), app, sessions: [], started: [] }
   const joined = { ...around, others, role, groups: new Set([...around.groups, ...(mine?.groups ?? [])]) }
   const { groups, members } = await groupMembers($, joined, published)
   // A group is named after the session that started it: this one's master, however long it was quiet.
@@ -559,10 +584,15 @@ export async function readUnpublished(
   if (own && !mine) views.push(...(await viewsOf($, around, [{ file: own, role }], now)))
   const sessions: Unpublished[] = []
   for (const { view, file } of views) {
-    sessions.push({ view, appId: appIdOf(file.id), startedIn: await around.groupOf(file), activeAt: file.mtime })
+    sessions.push({ view, appId: appIdOf(file.id), startedIn: await around.startedInOf(file), activeAt: file.mtime })
   }
+  // Archived sessions are among these too.
+  const started = listed.flatMap(({ path, id }) => {
+    const titles = [...(scans.get(path)?.titles ?? [])]
+    return titles.length > 0 ? [{ appId: appIdOf(id), id, titles }] : []
+  })
 
-  return { self: await selfOf($, joined, groups), app, sessions }
+  return { self: await selfOf($, joined, groups), app, sessions, started }
 }
 
 function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {

@@ -71,7 +71,6 @@ type Self = Awaited<ReturnType<typeof findMe>>
 const nobody: Self = {
   role: 'none',
   groups: [],
-  startedIn: null,
   startedTitles: [],
   title: '',
   appId: '',
@@ -234,7 +233,8 @@ function settleRole($: EngineInterface, found: Self, isSure: boolean) {
     ...found,
     appId: found.appId || me.appId,
     title: found.title || me.title,
-    startedIn: found.startedIn ?? me.startedIn,
+    // Until the app lists a new conversation, a report that opens it could pass for a brief.
+    startedIn: isEarly || found.startedIn === undefined ? me.startedIn : found.startedIn,
   }
   changed($)
 }

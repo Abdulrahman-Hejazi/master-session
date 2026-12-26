@@ -8,7 +8,7 @@ import type { LiveStatus, Me } from '../types'
 import { GLIDE_MS, type Dot } from './diagram'
 import { fromTranscript, inGroup, parseStatus, settle } from './live'
 import { liveFileName } from './publish'
-import { liveDir, readUnpublished, type AppSessions, type Self } from './sessions'
+import { liveDir, readUnpublished, type AppSessions, type Self, type Started } from './sessions'
 import { readSettings } from './settings'
 
 export const PANE = 'sub-sessions'
@@ -84,6 +84,7 @@ type Records = {
   titles: Map<string, string>
   archived: Set<string>
   unpublished: Seen[]
+  started: Started[]
 }
 
 /** What one reader keeps from check to check. */
@@ -117,12 +118,13 @@ async function readFiles($: EngineInterface, files: Reader['files']) {
 }
 
 async function readRecords($: EngineInterface, now: number, published: LiveStatus[]): Promise<Records> {
-  const { self, app, sessions } = await readUnpublished($, now, published)
+  const { self, app, sessions, started } = await readUnpublished($, now, published)
 
   return {
     readAt: now,
     self,
     ...namesIn(app),
+    started,
     unpublished: sessions.map(({ view, appId, startedIn, activeAt }) => ({
       // Found through this session's groups, which the transcript's view does not name.
       status: { ...fromTranscript(view, appId, startedIn), groups: self.groups, at: now },
@@ -166,21 +168,30 @@ function sessionsOf(reader: Reader): Seen[] {
   return all
 }
 
+/** Whether another session started one of this name: all there is to go by when its brief is not known. */
+function isNamedByOther(status: LiveStatus, all: Seen[], records: Records | null): boolean {
+  const names = [status.title, records?.titles.get(keyOf(status))]
+  const starters = [
+    ...all.map(one => ({ id: one.status.id, appId: one.status.appId, titles: one.status.startedTitles })),
+    ...(records?.started ?? []),
+  ]
+
+  return starters.some(one => !isSameSession(one, status) && one.titles.some(title => names.includes(title)))
+}
+
 /**
- * Whether a master stands above the group. One that was itself started does not,
- * unless it is the one that started this session: a group has its starter's app id.
+ * Whether a master stands above the group: the one that started this session,
+ * whose app id is the group's, or one that was not started itself.
  */
-function isAbove(me: Me, { status }: Seen, all: Seen[]): boolean {
+function isAbove(me: Self, { status }: Seen, all: Seen[], records: Records | null): boolean {
   if (status.role !== 'master') return false
-  const { appId, startedIn, title } = status
-  // Files of an earlier version do not say it: the names of the sessions others started do.
-  const wasStarted =
-    startedIn === undefined
-      ? all.some(other => other.status !== status && other.status.startedTitles.includes(title))
-      : startedIn !== null
+  const { appId, startedIn } = status
+  if (appId !== '' && appId === me.startedIn) return true
+  const wasStarted = startedIn === undefined ? isNamedByOther(status, all, records) : startedIn !== null
   if (!wasStarted) return true
 
-  return me.groups.includes(appId) && !me.groups.includes(startedIn ?? '')
+  // Without this session's brief, its groups tell, though they hold others than its starter's.
+  return me.startedIn === undefined && me.groups.includes(appId) && !me.groups.includes(startedIn ?? '')
 }
 
 /** The group around the session `ownId`, without its dots. */
@@ -190,14 +201,14 @@ function groupOf(reader: Reader, ownId: string, now: number): Omit<Group, 'dots'
   const ownAppId = records?.self.appId ?? ''
   const own = all.find(({ status }) => isSameSession(status, { id: ownId, appId: ownAppId }))
   // Its own file is newer than the records; a transcript's view says less than they do.
-  const me: Omit<Self, 'startedIn'> | undefined = own && !records?.unpublished.includes(own) ? own.status : records?.self
+  const me: Self | undefined = own && !records?.unpublished.includes(own) ? own.status : records?.self
   if (me === undefined || me.role === 'none') return { me: { role: 'none', groups: [] }, center: null, others: [] }
 
   const isListed = ({ status }: Seen) =>
     !records?.archived.has(status.id) && !records?.archived.has(status.appId)
   const around = all.filter(one => one !== own && isListed(one) && inGroup(me, one.status))
   if (own && isListed(own)) around.push(own)
-  const masters = around.filter(one => one !== own && isAbove(me, one, all)).sort(newestFirst)
+  const masters = around.filter(one => one !== own && isAbove(me, one, all, records)).sort(newestFirst)
   const middle = me.role === 'master' ? own : masters[0]
 
   // This session and the masters above it stay however long they are quiet.
