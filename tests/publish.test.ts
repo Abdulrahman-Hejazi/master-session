@@ -1,171 +1,33 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, test } from 'claude-code/testing'
 
 import { parseStatus } from '../hooks/live'
 import { liveFileName } from '../hooks/publish'
-import type { LiveStatus } from '../types'
-
-type Body = Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>
-type Engine = Parameters<Body>[0]
-type On = Parameters<Body>[1]
-
-const T0 = Date.parse('2026-12-05T12:00:00Z')
-const HOUR = 60 * 60_000
-const PROJECT = 'C:/cfg/projects/shop'
-const RECORDS = 'C:/app/Claude-Data/claude-code-sessions/org/account'
-const LIVE = 'C:/cfg/master-session-live'
-const REGISTRY = 'C:/cfg/master-sessions.txt'
-/** The master's app id, which is also the id of the group it starts. */
-const GROUP = 'local_00000000-0000-4000-8000-00000000000a'
-const APP = 'local_00000000-0000-4000-8000-00000000000b'
-const PEER = 'local_00000000-0000-4000-8000-00000000000c'
-const MASTER_FILE = `${PROJECT}/master-conversation.jsonl`
-
-/** The engine hands a hook the path as Windows spells it. */
-const slashes = (path: string) => path.replace(/\\/g, '/')
-const row = (value: unknown) => `${JSON.stringify(value)}\n`
-const prompt = (content: string) => row({ type: 'user', message: { content } })
-const says = (name: string, input: unknown, stop = 'tool_use') =>
-  row({
-    type: 'assistant',
-    timestamp: '2026-12-05T11:00:00Z',
-    message: { stop_reason: stop, content: [{ type: 'tool_use', name, input }] },
-  })
-const ends = row({ type: 'assistant', message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] } })
-/** What a master's brief says, in its own transcript and as the first prompt of the sub-session. */
-const notes = (group: string) => `Shared notes folder for this group of sessions: C:\\notes\\side-session-notes\\${group}`
-const BRIEF = prompt(notes(GROUP))
-const starts = (group: string) => says('mcp__ccd_session__start_session', { title: 'billing-api', prompt: notes(group) })
-const record = (conversations: string[], title: string) =>
-  JSON.stringify({ cliSessionId: conversations[conversations.length - 1], priorCliSessionIds: conversations.slice(0, -1), title })
-const status = (over: Partial<LiveStatus>): LiveStatus => ({
-  v: 1,
-  id: 'old-conversation',
-  appId: PEER,
-  role: 'sub',
-  groups: [GROUP],
-  startedTitles: [],
-  title: 'web-app',
-  cwd: 'D:/code/web',
-  state: 'idle',
-  why: null,
-  steps: [],
-  finished: [],
-  files: [],
-  agents: [],
-  messages: [],
-  context: null,
-  tookMs: null,
-  at: T0 - 30 * HOUR,
-  ...over,
-})
-
-/** Everything beneath the plugin, in memory: a disk, a clock, a store and one session. */
-function world(on: On, options: { pane?: boolean; files?: Record<string, string> } = {}) {
-  const clock = mock.clock(on, { now: T0 })
-  mock.store(on, options.pane === undefined ? {} : { pane: options.pane })
-  mock.env(on, { CLAUDE_CONFIG_DIR: 'C:/cfg', LOCALAPPDATA: 'C:/app' })
-  const disk = new Map<string, { text: string; mtimeMs: number }>()
-  const put = (path: string, text: string, mtimeMs = clock.now()) => void disk.set(path, { text, mtimeMs })
-  const at = {
-    clock,
-    disk,
-    put,
-    session: { id: 'conversation-1', state: { status: 'idle' } as { status: 'busy' | 'waiting' | 'idle' } },
-    /** What was written to the live folder, oldest first. */
-    writes: [] as { path: string; text: string; at: number }[],
-    /** When a write to the live folder was asked for, landed or not. */
-    tries: [] as number[],
-    isDiskBroken: false,
-    isFolderLost: false,
-    listTakesMs: 0,
-    writeTakesMs: 0,
-    isDelivered: true,
-    agents: [] as unknown[],
-    toolResult: { result: 'ok' } as Record<string, unknown>,
-    last: () => JSON.parse(at.writes[at.writes.length - 1]?.text ?? 'null') as LiveStatus,
-  }
-  for (const [path, text] of Object.entries(options.files ?? {})) put(path, text)
-
-  on('session.id', () => ({ value: at.session.id }))
-  on('session.cwd', () => {
-    if (at.isFolderLost) throw new Error('ENOENT')
-    return { value: 'D:/code/shop' }
-  })
-  on('session.info', () => ({
-    value: { transcriptPath: `${PROJECT}/${at.session.id}.jsonl`, state: at.session.state },
-  }))
-  on('agent.list', () => ({ value: at.agents as never }))
-  on('command.register', () => ({ value: undefined }) as never)
-  on('ui.open', () => ({ value: undefined }) as never)
-  on('fs.list', async (_, e) => {
-    if (at.listTakesMs > 0) await clock.sleep(at.listTakesMs)
-    const names = new Map<string, { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }>()
-    for (const [path, file] of disk) {
-      if (!path.startsWith(`${slashes(e.path)}/`)) continue
-      const [name = '', ...deeper] = path.slice(e.path.length + 1).split('/')
-      names.set(name, {
-        name,
-        kind: deeper.length > 0 ? 'dir' : 'file',
-        size: file.text.length,
-        mtimeMs: file.mtimeMs,
-        isLink: false,
-      })
-    }
-    if (names.size === 0) throw new Error('ENOENT')
-    return { value: [...names.values()] }
-  })
-  on('fs.stat', (_, e) => {
-    const file = disk.get(slashes(e.path))
-    if (!file) throw new Error('ENOENT')
-    return { value: { kind: 'file' as const, size: file.text.length, mtimeMs: file.mtimeMs, isLink: false } }
-  })
-  on('fs.read', (_, e) => {
-    const file = disk.get(slashes(e.path))
-    if (!file) throw new Error('ENOENT')
-    const from = e.offset ?? 0
-    return { value: file.text.slice(from, e.length === undefined ? undefined : from + e.length) }
-  })
-  on('fs.write', async (_, e) => {
-    const path = slashes(e.path)
-    if (path.startsWith(LIVE)) {
-      at.tries.push(clock.now())
-      if (at.writeTakesMs > 0) await clock.sleep(at.writeTakesMs)
-      if (at.isDiskBroken) throw new Error('EBUSY')
-      at.writes.push({ path, text: e.text, at: clock.now() })
-    }
-    put(path, e.text)
-    return { value: undefined }
-  })
-  on('fs.remove', (_, e) => {
-    if (!disk.delete(slashes(e.path))) throw new Error('ENOENT')
-    return { value: undefined }
-  })
-
-  // The engine's own end of each observed event.
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.state', (_, e) => ({ status: e.status }))
-  on('session.measure', (_, e) => ({ changed: e.changed }))
-  on('session.send', () =>
-    at.isDelivered ? { isDelivered: true as const } : { isDelivered: false as const, reason: 'Nobody by that name' },
-  )
-  on('session.receive', (_, e) => ({ text: e.text }))
-  on('turn.start', (_, e) => ({ turnId: e.turnId }))
-  on('turn.complete', (_, e) => ({ text: e.answer }))
-  on('tool.call', () => at.toolResult as never)
-  on('classic.SessionStart', () => ({}))
-
-  return at
-}
+import {
+  T0,
+  HOUR,
+  PROJECT,
+  RECORDS,
+  LIVE,
+  REGISTRY,
+  GROUP,
+  APP,
+  PEER,
+  MASTER_FILE,
+  row,
+  prompt,
+  says,
+  ends,
+  notes,
+  BRIEF,
+  starts,
+  record,
+  status,
+  world,
+  SUB,
+  type Engine,
+} from './world'
 
 type World = ReturnType<typeof world>
-
-/** A sub-session whose app record and first prompt are on disk, and its master's transcript. */
-const SUB = {
-  [`${PROJECT}/conversation-1.jsonl`]: BRIEF,
-  [`${RECORDS}/${APP}.json`]: record(['conversation-1'], 'billing-api'),
-  [`${RECORDS}/${GROUP}.json`]: record(['master-conversation'], 'platform'),
-  [MASTER_FILE]: starts(GROUP),
-}
 
 const state = ($: Engine, status: 'busy' | 'waiting' | 'idle', waitingFor?: 'permission prompt' | 'input needed') =>
   $.session.state({ status, ...(waitingFor ? { waitingFor } : {}) })

@@ -272,16 +272,20 @@ const SUB_BRIEF =
 const STARTED_BY = /^\s*(?:Another Claude session sent a message:\s*)?<cross-session-message from="(local_[0-9a-f-]{36})"/
 
 /**
+ * Only the first prompts can name a group: a session that later quotes a brief
+ * (reading another session's transcript) is not a sub-session for it.
+ */
+export const HEAD_PROMPTS = 3
+
+/**
  * The group a sub-session belongs to, read from its first messages: the
  * app starts each sub-session with a brief naming the group's notes folder.
  * Null for a session nobody started (a master, or any other session).
  */
 export function groupOfHead(head: string): string | null {
-  // Only the first prompts count: a session that later quotes a brief
-  // (reading another session's transcript) is not a sub-session for it.
   let prompts = 0
   for (const line of head.split('\n')) {
-    if (prompts >= 3) break
+    if (prompts >= HEAD_PROMPTS) break
     if (!line.startsWith('{')) continue
     let row: Args
     try {

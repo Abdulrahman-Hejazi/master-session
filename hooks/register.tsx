@@ -18,7 +18,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentWork, Role, StepStatus, WorkView } from '../types'
+import type { AgentWork, Me, Role, StepStatus, WorkView } from '../types'
 import { addTouch, applyPlan, firstLine, touchOf } from './parse'
 import {
   REGISTER_CMD,
@@ -34,10 +34,11 @@ import { hookPublisher, roleChanged, startPublishing } from './publish'
 import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
 import { STATE_COLOR, byAttention, overview, queuedLabel, stateLabel, stateOf } from './look'
 import { summaryText } from './summary'
+import { PANE, whileShown } from './watch'
 
-const PANE = 'sub-sessions'
 /** The group summary's commands: the short name first, the original kept as an alias. */
 const SUMMARY_COMMANDS = ['subs', 'sub-sessions'] as const
+/** How often the pane's list is read while the pane is shown. */
 const REFRESH_MS = 30_000
 
 // Change a tag when that value's fields change: it declines what an
@@ -57,7 +58,6 @@ const me = atom({ plugin: 'master-session', key: 'me' } as const, { role: 'none'
 
 const STEP_MARK: Record<StepStatus, string> = { completed: '✓', in_progress: '▸', pending: '○' }
 
-let isRefreshing = false
 let openedFor: Role = 'none'
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
@@ -65,24 +65,71 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const titleFor = (role: Role) =>
   role === 'master' ? 'Sub-sessions' : role === 'sub' ? 'Session group' : 'Sessions'
 
-async function refresh($: EngineInterface) {
-  if (isRefreshing) return
-  isRefreshing = true
-  try {
-    const now = await $.clock.now()
-    const found = await readSessions($, now)
-    if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
-    if (!same(await read($, me), found.me)) await update($, me, () => found.me)
-    const nextAgents = await readAgents($, now)
-    if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
-    // The pane opens by itself in a master and in a sub-session, once each.
-    if (found.me.role !== 'none' && openedFor !== found.me.role) {
-      openedFor = found.me.role
-      void $.ui.open({ id: PANE, title: titleFor(found.me.role) })
-    }
-  } finally {
-    isRefreshing = false
-  }
+// ---------- the pane's list, and who this session is ----------
+
+let refreshing: Promise<void> | undefined
+let refreshedAt = -Infinity
+
+/** Reads what the pane's list and /subs show. Who asks while it is being read waits for that. */
+function refresh($: EngineInterface): Promise<void> {
+  refreshing ??= readList($).finally(() => {
+    refreshing = undefined
+  })
+
+  return refreshing
+}
+
+async function readList($: EngineInterface) {
+  const now = await $.clock.now()
+  refreshedAt = now
+  const found = await readSessions($, now)
+  if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
+  if (!same(await read($, me), found.me)) await update($, me, () => found.me)
+  const nextAgents = await readAgents($, now)
+  if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
+  openOnce($, found.me.role)
+}
+
+let list: { stop: () => void } | undefined
+
+/** Keeps the list fresh while the pane is shown, until it is closed. */
+function followList($: EngineInterface) {
+  list?.stop()
+  const following = whileShown(
+    $,
+    async () => {
+      if ((await $.clock.now()) - refreshedAt >= REFRESH_MS) await refresh($)
+    },
+    () => following.stop(),
+  )
+  list = following
+}
+
+function openPane($: EngineInterface, role: Role) {
+  $.ui
+    .open({ id: PANE, title: titleFor(role) })
+    .then(() => followList($))
+    .catch(() => undefined)
+}
+
+const isToOpen = (role: Role) => role !== 'none' && openedFor !== role
+
+/** The pane opens by itself in a master and in a sub-session, once each. */
+function openOnce($: EngineInterface, role: Role) {
+  if (!isToOpen(role)) return
+  openedFor = role
+  openPane($, role)
+}
+
+/** After each check of this session's role: the pane, and the note to the model, go by it. */
+async function roleChecked($: EngineInterface, now: Me) {
+  // It opens with its list read.
+  if (isToOpen(now.role)) await refresh($).catch(() => undefined)
+  const was = await read($, me)
+  if (!same(was, now)) await update($, me, () => now)
+  // A pane that is shown reads its list again at its next look.
+  if (was.role !== now.role) refreshedAt = -Infinity
+  openOnce($, now.role)
 }
 
 // ---------- the guard: registry and folders ----------
@@ -100,7 +147,10 @@ async function readRegistry($: EngineInterface) {
 async function isRegistered($: EngineInterface): Promise<boolean> {
   const [id, { entries }] = await Promise.all([$.session.id(), readRegistry($)])
 
-  return entries.has(id) || knownSiblings(id).some(one => entries.has(one))
+  if (entries.has(id)) return true
+  if (entries.size === 0) return false
+
+  return (await knownSiblings($, id)).some(one => entries.has(one))
 }
 
 /** Keeps a master in use registered: its date is renewed once a day, so the
@@ -110,7 +160,7 @@ async function renewIfStale($: EngineInterface) {
   const [id, registry] = await Promise.all([$.session.id(), readRegistry($)])
   const day = registry.entries.get(id)
   if (day === registry.today || !isSessionId(id)) return
-  if (day === undefined && !knownSiblings(id).some(one => registry.entries.has(one))) return
+  if (day === undefined && !(await knownSiblings($, id)).some(one => registry.entries.has(one))) return
   registry.entries.set(id, registry.today)
   await $.fs.write(registry.path, formatRegistry(registry.entries))
 }
@@ -122,9 +172,8 @@ async function setMaster($: EngineInterface, isMaster: boolean) {
   if (!isSessionId(id)) return
   const registry = await readRegistry($)
   if (isMaster) registry.entries.set(id, registry.today)
-  else if (![id, ...knownSiblings(id)].map(one => registry.entries.delete(one)).some(Boolean)) return
+  else if (![id, ...(await knownSiblings($, id))].map(one => registry.entries.delete(one)).some(Boolean)) return
   await $.fs.write(registry.path, formatRegistry(registry.entries))
-  void refresh($).catch(() => undefined)
   roleChanged($)
 }
 
@@ -185,11 +234,9 @@ export const register: Register = on => {
         immediate: true,
       })
     }
-    void refresh($).catch(() => undefined)
-    startPublishing($)
-    $.clock.every(REFRESH_MS, () => {
-      void refresh($).catch(() => undefined)
-    })
+    startPublishing($, now => void roleChecked($, now).catch(() => undefined))
+    // After a reload, a pane that stayed open.
+    followList($)
 
     return next(e)
   })
@@ -202,7 +249,7 @@ export const register: Register = on => {
     on('command.run', { command }, async $ => {
       await refresh($).catch(() => undefined)
       const { role } = await read($, me)
-      void $.ui.open({ id: PANE, title: titleFor(role) }).catch(() => undefined)
+      openPane($, role)
       const text = summaryText(role, await read($, sessions), await read($, agents))
 
       // For the person alone: the model's context stays as it was.

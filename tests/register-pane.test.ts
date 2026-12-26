@@ -1,0 +1,209 @@
+import { expect, test } from 'claude-code/testing'
+
+import { APP, BRIEF, MASTER_FILE, PROJECT, RECORDS, REGISTRY, SUB, T0, prompt, record, row, world, type Engine, type On } from './world'
+
+const MINUTES = 60_000
+const PANE = 'sub-sessions'
+
+const start = ($: Engine) => $.session.start({ cwd: 'D:/code/shop', surface: 'desktop', isInteractive: true })
+const edit = ($: Engine) =>
+  $.tool.call({ tool: 'Edit', file_path: 'D:/code/shop/a.ts', old_string: 'a', new_string: 'b' } as Parameters<
+    typeof $.tool.call
+  >[0])
+/** The ids of what this plugin adds to the model's instructions. */
+const notesOf = async ($: Engine) => {
+  const { sections } = await $.prompt.compose({
+    model: 'claude-opus-5-5',
+    promptModel: 'claude-opus-5-5',
+    surfaces: ['desktop'],
+    tools: [],
+    outputStyle: null,
+    traits: [],
+  })
+  return sections.map(section => section.id)
+}
+const base = (on: On) => on('prompt.compose', () => ({ sections: [] }))
+const show = (at: ReturnType<typeof world>, isShown: boolean) => {
+  at.panes = at.panes.map(pane => ({ ...pane, isShown }))
+}
+/** Transcripts are looked for in the projects folder, by the list and by the role check alike. */
+const looks = (at: ReturnType<typeof world>) => at.fsCalls.filter(one => one === 'list C:/cfg/projects').length
+
+test('the pane of a sub-session opens once, by itself, with its list read', async ($, on) => {
+  const at = world(on, { files: SUB })
+  at.isOpenedShown = false
+  base(on)
+  await start($)
+  await at.clock.settle()
+  expect(at.panes).toMatchObject([{ id: PANE, title: 'Session group' }])
+  const ui = await $.ui.mount({
+    plugin: 'master-session',
+    component: 'Pane',
+    requestId: PANE,
+    surface: 'terminal',
+    props: {
+      title: 'Session group',
+      isFocused: false,
+      bodyColumns: 60,
+      placement: 'dock',
+      scroll: { offset: 0, bodyRows: 40 },
+      view: {},
+    },
+  })
+  // The master's row: its transcript has no title, so the start of its id.
+  expect(await ui.find({ type: 'Text', text: /^master-c$/ })).toBeDefined()
+  await ui.unmount()
+  expect(await notesOf($)).toEqual(['master-session:sub-session'])
+
+  at.panes = []
+  await at.clock.advance(5 * MINUTES)
+  expect(at.panes).toEqual([])
+})
+
+test('the list is read every 30 s while the pane is shown, and at once when it is shown again', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await start($)
+  await at.clock.advance(1_000)
+  at.fsCalls.length = 0
+  await at.clock.advance(2 * MINUTES)
+  expect(looks(at)).toBe(4)
+
+  show(at, false)
+  await at.clock.advance(1_000)
+  at.fsCalls.length = 0
+  await at.clock.advance(10 * MINUTES)
+  expect(at.fsCalls).toEqual([])
+
+  show(at, true)
+  await at.clock.advance(500)
+  expect(looks(at)).toBe(1)
+})
+
+test('a closed pane is no longer asked about, and /subs brings it back', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await start($)
+  await at.clock.advance(1_000)
+  at.panes = []
+  await at.clock.advance(1_000)
+  at.paneChecks = 0
+  at.fsCalls.length = 0
+  await at.clock.advance(10 * MINUTES)
+  expect(at.paneChecks).toBe(0)
+  expect(at.fsCalls).toEqual([])
+
+  await $.command.run({ command: 'subs', args: '' } as Parameters<typeof $.command.run>[0])
+  at.fsCalls.length = 0
+  await at.clock.advance(1 * MINUTES)
+  expect(looks(at)).toBe(2)
+})
+
+test('a session outside any group opens no pane and reads nothing by the clock', async ($, on) => {
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('hello') } })
+  base(on)
+  await start($)
+  await at.clock.advance(1_000)
+  at.fsCalls.length = 0
+  await at.clock.advance(10 * MINUTES)
+  expect(at.panes).toEqual([])
+  expect(at.fsCalls).toEqual([])
+  expect(await notesOf($)).toEqual([])
+})
+
+test('a pane opened with /subs is retitled when the session joins a group', async ($, on) => {
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('hello') } })
+  await start($)
+  await at.clock.settle()
+  await $.command.run({ command: 'subs', args: '' } as Parameters<typeof $.command.run>[0])
+  expect(at.panes).toMatchObject([{ title: 'Sessions' }])
+  await $.tool.call({ tool: 'Bash', command: 'echo master-session-register' } as Parameters<typeof $.tool.call>[0])
+  await at.clock.settle()
+  expect(at.panes).toMatchObject([{ title: 'Sub-sessions' }])
+})
+
+test('a pane that was open before a reload is followed again', async ($, on) => {
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('hello') } })
+  at.panes = [{ id: PANE, title: 'Sessions', isShown: true, isFocused: false, isPlaced: true }]
+  await start($)
+  await at.clock.advance(1_000)
+  at.fsCalls.length = 0
+  await at.clock.advance(1 * MINUTES)
+  expect(looks(at)).toBe(2)
+})
+
+test('a session named into a group by its third prompt is one from that turn on', async ($, on) => {
+  const at = world(on, {
+    files: { ...SUB, [`${PROJECT}/conversation-1.jsonl`]: prompt('hi') },
+  })
+  base(on)
+  await start($)
+  let said = prompt('hi')
+  for (const text of ['hi', 'and more', JSON.parse(BRIEF).message.content as string]) {
+    if (text !== 'hi') said += prompt(text)
+    at.put(`${PROJECT}/conversation-1.jsonl`, said)
+    await $.turn.start({ text, turnId: text.slice(0, 5) })
+    await at.clock.advance(1_000)
+  }
+
+  expect(await notesOf($)).toEqual(['master-session:sub-session'])
+  expect(at.panes).toHaveLength(1)
+})
+
+test('registering opens the pane as a master, and off takes the role back', async ($, on) => {
+  const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
+  base(on)
+  on('command.run', () => ({ text: '' }))
+  const run = (args: string) =>
+    $.command.run({ command: 'master-session:master-session', args } as Parameters<typeof $.command.run>[0])
+  await start($)
+  await at.clock.settle()
+  expect(at.panes).toEqual([])
+  await run('')
+  await at.clock.settle()
+  expect(at.panes).toMatchObject([{ title: 'Sub-sessions' }])
+  expect(await notesOf($)).toEqual(['master-session:master'])
+  expect((await edit($)).deny).toBeDefined()
+
+  await at.clock.advance(1_000)
+  at.fsCalls.length = 0
+  await run('off')
+  await at.clock.advance(500)
+  // Once for the role, and once for the list of the pane on show.
+  expect(looks(at)).toBe(2)
+  expect(await notesOf($)).toEqual([])
+  expect((await edit($)).deny).toBe(undefined)
+})
+
+test('a master stays guarded after a /clear once the app lists it, with its pane hidden', async ($, on) => {
+  const at = world(on, {
+    files: {
+      [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate'),
+      [`${RECORDS}/${APP}.json`]: record(['conversation-1'], 'platform'),
+      [REGISTRY]: 'conversation-1\t2026-12-05\n',
+    },
+  })
+  base(on)
+  await start($)
+  await at.clock.advance(1_000)
+  show(at, false)
+  at.session.id = 'conversation-2'
+  await $.classic.SessionStart({ source: 'clear' })
+  await at.clock.advance(2_000)
+  at.put(`${RECORDS}/${APP}.json`, record(['conversation-1', 'conversation-2'], 'platform'))
+  await at.clock.advance(40_000)
+
+  expect(await notesOf($)).toEqual(['master-session:master'])
+  expect((await edit($)).deny).toBeDefined()
+  expect(at.disk.get(REGISTRY)?.text).toContain('conversation-2')
+})
+
+test('while the app does not list a session, the guard looks for it at most every 30 s', async ($, on) => {
+  const at = world(on, { files: { [REGISTRY]: 'some-other-master\t2026-12-05\n', [MASTER_FILE]: row({ type: 'user' }) } })
+  await start($)
+  await at.clock.advance(31_000)
+  at.fsCalls.length = 0
+  for (let n = 0; n < 5; n += 1) await edit($)
+  await at.clock.settle()
+
+  expect(at.clock.now()).toBe(T0 + 31_000)
+  expect(at.fsCalls.filter(one => one === 'list C:/app/Claude-Data').length).toBeLessThanOrEqual(2)
+})

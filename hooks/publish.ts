@@ -6,9 +6,20 @@
 // in a group. A message's text is looked at for its sender and never kept.
 import type { EngineInterface, Register, SessionState, TurnCompleteReason } from 'claude-code'
 
-import type { LiveMessage, LiveStatus, PlanStep, Touch } from '../types'
+import type { LiveMessage, LiveStatus, Me, PlanStep, Touch } from '../types'
 import { deriveState, parseStatus } from './live'
-import { addFinished, addTouch, applyPlan, baseName, isPlanTool, retired, shortPath, stepsOf, touchOf } from './parse'
+import {
+  HEAD_PROMPTS,
+  addFinished,
+  addTouch,
+  applyPlan,
+  baseName,
+  isPlanTool,
+  retired,
+  shortPath,
+  stepsOf,
+  touchOf,
+} from './parse'
 import { findMe, liveDir, ownTranscript, readAgents } from './sessions'
 import { readSettings } from './settings'
 
@@ -40,7 +51,8 @@ type Conversation = {
   context: LiveStatus['context']
   endReason: TurnCompleteReason | undefined
   tookMs: number | null
-  hasPrompt: boolean
+  /** Prompts seen since this module loaded. */
+  prompts: number
 }
 const newConversation = (id: string): Conversation => ({
   id,
@@ -51,7 +63,7 @@ const newConversation = (id: string): Conversation => ({
   context: null,
   endReason: undefined,
   tookMs: null,
-  hasPrompt: false,
+  prompts: 0,
 })
 
 let talk = newConversation('')
@@ -169,6 +181,8 @@ let checks: Promise<void> = Promise.resolve()
 /** When an answer that may have come too early is asked for again. */
 let recheckAt: 'call' | 'turn-end' | null = null
 let masterRetry: { cancel: () => void } | undefined
+/** Told who this session is after each check, changed or not. */
+let onChecked: (me: Me) => void = () => undefined
 
 /**
  * Finds this session's role. A first prompt, and the app's record of a new
@@ -192,19 +206,24 @@ async function findRole($: EngineInterface, isSure: boolean) {
     const found = await findMe($, await $.clock.now())
     // Another conversation began meanwhile, and with it another check.
     if (asked !== talk) return
-    // The app does not list this conversation yet, though it knew the one before.
-    const isEarly = found.appId === '' && me.appId !== ''
-    if (!isSure && (found.role === 'none' || found.appId === '')) recheckAt = 'call'
-    else if (isEarly || (found.appId === '' && left !== null)) recheckAt = 'turn-end'
-    if (found.role === 'none' && me.role !== 'none') {
-      if (isEarly || !isSure) return
-      leave($)
-    }
-    me = { ...found, appId: found.appId || me.appId, title: found.title || me.title }
-    changed($)
+    settleRole($, found, isSure)
+    onChecked({ role: me.role, groups: me.groups })
   } finally {
     if (me.role === 'sub' && !me.hasMaster) masterRetry = $.clock.after(MASTER_RETRY_MS, () => void retryMaster($))
   }
+}
+
+function settleRole($: EngineInterface, found: Self, isSure: boolean) {
+  // The app does not list this conversation yet, though it knew the one before.
+  const isEarly = found.appId === '' && me.appId !== ''
+  if (!isSure && (found.role === 'none' || found.appId === '')) recheckAt = 'call'
+  else if (isEarly || (found.appId === '' && left !== null)) recheckAt = 'turn-end'
+  if (found.role === 'none' && me.role !== 'none') {
+    if (isEarly || !isSure) return
+    leave($)
+  }
+  me = { ...found, appId: found.appId || me.appId, title: found.title || me.title }
+  changed($)
 }
 
 async function retryMaster($: EngineInterface) {
@@ -369,8 +388,12 @@ async function sweep($: EngineInterface) {
 
 // ---------- the events ----------
 
-/** At `session.start`, which a reload raises too. One module can hook it once, so register.tsx calls this. */
-export function startPublishing($: EngineInterface): void {
+/**
+ * At `session.start`, which a reload raises too. One module can hook it once, so register.tsx
+ * calls this, and hears through `whenChecked` who the session turns out to be.
+ */
+export function startPublishing($: EngineInterface, whenChecked: typeof onChecked): void {
+  onChecked = whenChecked
   note($, async () => {
     await followConversation($)
     // Only changes are raised: what the session is doing now is read once.
@@ -439,10 +462,9 @@ export function hookPublisher(on: Parameters<Register>[0]): void {
         turnStartedAt = now
         // The row of its prompt was appended just before, and took them in already.
         takeIn(Math.max(0, held - turnTook.count), now)
-        if (!talk.hasPrompt) {
-          talk.hasPrompt = true
-          checkRole($)
-        }
+        talk.prompts += 1
+        // Outside a group, the next prompts can still name one.
+        if (talk.prompts === 1 || (talk.prompts <= HEAD_PROMPTS && me.role === 'none')) checkRole($)
         changed($)
       })
     }),

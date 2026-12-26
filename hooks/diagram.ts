@@ -28,7 +28,8 @@ export type Scene = {
 }
 
 const PULSE_MS = 1500
-const GLIDE_MS = 1000
+/** How long a dot is on its way. */
+export const GLIDE_MS = 1000
 
 const MASTER_R = 31
 const NODE_R = 20

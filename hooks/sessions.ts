@@ -3,7 +3,7 @@
 import { atom, read } from 'claude-code'
 import type { AgentInfo, EngineInterface } from 'claude-code'
 
-import type { AgentWork, Me, Role, WorkView } from '../types'
+import type { AgentWork, LiveStatus, Me, Role, WorkView } from '../types'
 import {
   STARTS_SESSIONS,
   baseName,
@@ -24,6 +24,8 @@ import {
 
 /** A group's session stays listed while its transcript changed this recently. */
 const GROUP_WINDOW_MS = 24 * 60 * 60_000
+/** While the app does not list a conversation, its records are asked for it again this often. */
+const APP_RETRY_MS = 30_000
 /** Outside any group, other sessions are listed while this recent. */
 const LOOSE_WINDOW_MS = 30 * 60_000
 /** A session is "working" while its transcript changed this recently. */
@@ -97,9 +99,22 @@ const noAppSessions = (): AppSessions => ({
   archived: new Set(),
   nameOf: new Map(),
 })
-/** The last answer of appSessions, for the guard's registry check between refreshes. */
+/** The last answer of appSessions, for the guard's registry check, and when it came. */
 let lastApp = noAppSessions()
-export const knownSiblings = (id: string): string[] => lastApp.siblingsOf.get(id) ?? [id]
+let lastAppAt = -Infinity
+
+/**
+ * Every conversation of the app session that `id` belongs to. The app writes a
+ * new conversation (after a /clear) down a moment late, so one it does not list
+ * is looked for again, now and then.
+ */
+export async function knownSiblings($: EngineInterface, id: string): Promise<string[]> {
+  if (!lastApp.siblingsOf.has(id) && (await $.clock.now()) - lastAppAt >= APP_RETRY_MS) {
+    await appSessions($).catch(() => undefined)
+  }
+
+  return lastApp.siblingsOf.get(id) ?? [id]
+}
 
 /** Folders holding the desktop app's Code session records: one per signed-in account. */
 async function sessionRecordDirs($: EngineInterface): Promise<string[]> {
@@ -153,6 +168,7 @@ export async function appSessions($: EngineInterface): Promise<AppSessions> {
     }
   }
   lastApp = app
+  lastAppAt = await $.clock.now()
 
   return app
 }
@@ -191,14 +207,14 @@ function ago(ms: number): string {
   return min < 60 ? `${min}m` : `${Math.floor(min / 60)}h`
 }
 
-async function listTranscripts($: EngineInterface, root: string, now: number) {
+/** Every transcript on disk, newest first. */
+async function listTranscripts($: EngineInterface, root: string) {
   const found: Transcript[] = []
   for (const project of await $.fs.list(root).catch(() => [])) {
     if (project.kind !== 'dir') continue
     const dir = `${root}/${project.name}`
     for (const file of await $.fs.list(dir).catch(() => [])) {
       if (file.kind !== 'file' || !file.name.endsWith('.jsonl')) continue
-      if (now - file.mtimeMs > GROUP_WINDOW_MS) continue
       found.push({
         path: `${dir}/${file.name}`,
         id: file.name.slice(0, -'.jsonl'.length),
@@ -314,12 +330,16 @@ async function sessionView(
   }
 }
 
-/** This session's role, from its own transcripts and the registry, and the sessions around it. */
-async function lookAround($: EngineInterface, now: number) {
+/**
+ * This session's role, from its own transcripts and the registry, and the
+ * sessions around it. `isOwnKept` knows this session however long it was quiet.
+ */
+async function lookAround($: EngineInterface, now: number, isOwnKept = false) {
   const ownId = await $.session.id()
   const dir = await configDir($)
   const registry = mastersIn(await $.fs.read(`${dir}/master-sessions.txt`).catch(() => ''))
-  const all = await listTranscripts($, `${dir}/projects`, now)
+  const listed = await listTranscripts($, `${dir}/projects`)
+  const all = listed.filter(file => now - file.mtime <= GROUP_WINDOW_MS)
   const app = await appSessions($).catch(() => lastApp)
   const byId = new Map(all.map(file => [file.id, file]))
   // One app session can own several conversations (one per /clear): its
@@ -350,7 +370,7 @@ async function lookAround($: EngineInterface, now: number) {
     return merged
   }
   const ownSiblings = new Set(app.siblingsOf.get(ownId) ?? [ownId])
-  const own = byId.get(ownId)
+  const own = byId.get(ownId) ?? (isOwnKept ? listed.find(file => file.id === ownId) : undefined)
   const others = all.filter(file => !ownSiblings.has(file.id))
 
   // Who am I?
@@ -362,17 +382,22 @@ async function lookAround($: EngineInterface, now: number) {
   const groups = new Set<string>(ownGroup ? [ownGroup] : [])
   if (isMaster) for (const group of ownScan?.groups ?? []) groups.add(group)
 
-  return { ownId, own, ownScan, role, groups, all, others, app, byId, siblings, isRegistered, groupOf, scanAll }
+  return {
+    ownId, own, ownGroup, ownScan, role, groups,
+    listed, all, others, app, byId, siblings, isRegistered, groupOf, scanAll,
+  }
 }
+type Around = Awaited<ReturnType<typeof lookAround>>
 
 type Member = { file: Transcript; role: Role }
 
 /**
  * Who is in my group? Sub-sessions are known by their brief's group; a
  * master names the sessions it started by title, and once one of a group
- * matches, the group brings in the rest (a renamed one included).
+ * matches, the group brings in the rest (a renamed one included). Members
+ * known already, whose transcripts are not among `others`, link groups too.
  */
-async function groupMembers($: EngineInterface, around: Awaited<ReturnType<typeof lookAround>>) {
+async function groupMembers($: EngineInterface, around: Around, known: readonly LiveStatus[] = []) {
   const { own, ownScan, role, others, isRegistered, groupOf, scanAll } = around
   const groups = new Set(around.groups)
   const members: Member[] = []
@@ -385,12 +410,16 @@ async function groupMembers($: EngineInterface, around: Awaited<ReturnType<typeo
   }
   if (role === 'master') {
     for (const sub of subs) if (ownScan?.titles.has(sub.title)) groups.add(sub.group)
+    for (const one of known) {
+      if (one.role === 'sub' && ownScan?.titles.has(one.title)) for (const group of one.groups) groups.add(group)
+    }
   }
   for (const sub of subs) if (groups.has(sub.group)) members.push({ file: sub.file, role: 'sub' })
   if (role === 'sub' && own) {
     // The master of my group: a session that started sessions (or is
     // registered) and that names my group's folder or one of us by title.
     const ours = new Set(members.map(m => subs.find(s => s.file === m.file)?.title ?? ''))
+    for (const one of known) if (one.groups.some(group => groups.has(group))) ours.add(one.title)
     ours.add((await tailOf($, own)).title ?? '')
     ours.delete('')
     for (const file of notSubs.slice(0, MAX_SCANNED)) {
@@ -405,16 +434,13 @@ async function groupMembers($: EngineInterface, around: Awaited<ReturnType<typeo
   return { groups, members }
 }
 
-/** This session's own part, without reading what the others are doing. */
-export async function findMe(
-  $: EngineInterface,
-  now: number,
-): Promise<Me & { startedTitles: string[]; title: string; appId: string; hasMaster: boolean }> {
-  const around = await lookAround($, now)
+/** What a session is in its group: enough to tell who else is in it. */
+export type Self = Me & { startedTitles: string[]; title: string; appId: string }
+
+async function selfOf($: EngineInterface, around: Around, groups: Set<string>): Promise<Self> {
   const { role, ownId, own, ownScan, app } = around
   const { appId = '', title = '' } = app.nameOf.get(ownId) ?? {}
-  if (role === 'none') return { role, groups: [], startedTitles: [], title, appId, hasMaster: false }
-  const { groups, members } = await groupMembers($, around)
+  if (role === 'none') return { role, groups: [], startedTitles: [], title, appId }
   // The app names a group after the session that starts it.
   if (role === 'master' && appId !== '') groups.add(appId)
 
@@ -424,23 +450,25 @@ export async function findMe(
     startedTitles: [...(ownScan?.titles ?? [])],
     title: title || (own && (await tailOf($, own)).title) || '',
     appId,
+  }
+}
+
+/** This session's own part, without reading what the others are doing. */
+export async function findMe($: EngineInterface, now: number): Promise<Self & { hasMaster: boolean }> {
+  const around = await lookAround($, now)
+  const { role } = around
+  const { groups, members } =
+    role === 'none' ? { groups: around.groups, members: [] } : await groupMembers($, around)
+
+  return {
+    ...(await selfOf($, around, groups)),
     hasMaster: role === 'master' || members.some(member => member.role === 'master'),
   }
 }
 
-/** Works out this session's role and group, then the sessions to show. */
-export async function readSessions($: EngineInterface, now: number) {
-  const around = await lookAround($, now)
-  const { role, all, others, app, byId, siblings, isRegistered, groupOf } = around
-  const { groups, members } = await groupMembers($, around)
-  if (role === 'none') {
-    for (const file of others) {
-      if (now - file.mtime > LOOSE_WINDOW_MS) break
-      const group = await groupOf(file)
-      members.push({ file, role: isRegistered(file.id) ? 'master' : group ? 'sub' : 'none' })
-    }
-  }
-
+/** What the members show, the master first, then the most recent. */
+async function viewsOf($: EngineInterface, around: Around, members: Member[], now: number) {
+  const { app, byId, siblings } = around
   // One row per app session, shown by its current conversation (or its newest
   // one on disk). Archived sessions still link a group above, but aren't listed.
   const rows = new Map<string, Member>()
@@ -456,13 +484,31 @@ export async function readSessions($: EngineInterface, now: number) {
   const listed = [...rows.values()]
   const rank = (r: Role) => (r === 'master' ? 0 : 1)
   listed.sort((a, b) => rank(a.role) - rank(b.role) || b.file.mtime - a.file.mtime)
-  const views: WorkView[] = []
+  const views: { view: WorkView; file: Transcript }[] = []
   for (const member of listed.slice(0, MAX_SESSIONS)) {
     const earlier = siblings(member.file.id)
       .filter(one => one.id !== member.file.id)
       .slice(0, MAX_EARLIER)
-    views.push(await sessionView($, member.file, member.role, now, earlier))
+    views.push({ view: await sessionView($, member.file, member.role, now, earlier), file: member.file })
   }
+
+  return views
+}
+
+/** Works out this session's role and group, then the sessions to show. */
+export async function readSessions($: EngineInterface, now: number) {
+  const around = await lookAround($, now)
+  const { role, all, others, isRegistered, groupOf } = around
+  const { groups, members } = await groupMembers($, around)
+  if (role === 'none') {
+    for (const file of others) {
+      if (now - file.mtime > LOOSE_WINDOW_MS) break
+      const group = await groupOf(file)
+      members.push({ file, role: isRegistered(file.id) ? 'master' : group ? 'sub' : 'none' })
+    }
+  }
+
+  const views = (await viewsOf($, around, members, now)).map(one => one.view)
 
   const live = new Set(all.map(file => file.path))
   for (const cache of [heads, tails, scans]) {
@@ -470,6 +516,49 @@ export async function readSessions($: EngineInterface, now: number) {
   }
 
   return { views, me: { role, groups: [...groups] } satisfies Me }
+}
+
+/** A session of the group with no status file: what its transcript shows, and when that last changed. */
+export type Unpublished = { view: WorkView; appId: string; activeAt: number }
+
+/**
+ * This session, and those of its group that are not among `published`, the
+ * ones known from their status files: no transcript of theirs is read.
+ */
+export async function readUnpublished(
+  $: EngineInterface,
+  now: number,
+  published: readonly LiveStatus[],
+): Promise<{ self: Self; app: AppSessions; sessions: Unpublished[] }> {
+  const around = await lookAround($, now, true)
+  const { ownId, own, app, listed } = around
+  const appIdOf = (id: string) => app.nameOf.get(id)?.appId ?? ''
+  /** The status of the app session a conversation belongs to. */
+  const statusOf = (id: string) => {
+    const conversations = app.siblingsOf.get(id) ?? [id]
+    return published.find(one => conversations.includes(one.id) || (one.appId !== '' && one.appId === appIdOf(id)))
+  }
+  const others = around.others.filter(file => statusOf(file.id) === undefined)
+  // This session's own file can know more than its transcript: a /clear leaves the brief behind.
+  const mine = statusOf(ownId)
+  const role = mine?.role ?? around.role
+  if (role === 'none') return { self: await selfOf($, around, new Set()), app, sessions: [] }
+  const joined = { ...around, others, role, groups: new Set([...around.groups, ...(mine?.groups ?? [])]) }
+  const { groups, members } = await groupMembers($, joined, published)
+  // A group is named after the session that started it: this one's master, however long it was quiet.
+  const starters = new Set(role === 'sub' ? groups : [])
+  if (around.ownGroup !== null) starters.add(around.ownGroup)
+  for (const file of listed) {
+    if (starters.has(appIdOf(file.id)) && statusOf(file.id) === undefined) members.push({ file, role: 'master' })
+  }
+  const views = await viewsOf($, around, members, now)
+  if (own && !mine) views.push(...(await viewsOf($, around, [{ file: own, role }], now)))
+
+  return {
+    self: await selfOf($, joined, groups),
+    app,
+    sessions: views.map(({ view, file }) => ({ view, appId: appIdOf(file.id), activeAt: file.mtime })),
+  }
 }
 
 function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
