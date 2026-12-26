@@ -18,8 +18,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentWork, Group, Me, Role } from '../types'
-import { fromTranscript } from './live'
+import type { AgentWork, Me, Role } from '../types'
 import { addTouch, applyPlan, touchOf } from './parse'
 import {
   REGISTER_CMD,
@@ -32,11 +31,11 @@ import {
   type Folders,
 } from './guard'
 import { drawnViews, followDiagram, forgetDetails, hookPane, isDiagramFollowed, leaveDiagram } from './pane'
-import { checksBegun, hookPublisher, publishAgain, roleChanged, startPublishing } from './publish'
+import { checksBegun, hookPublisher, roleChanged, startPublishing } from './publish'
 import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
-import { readSettings, saveSetting } from './settings'
-import { namedText, summaryText } from './summary'
-import { PANE, readGroup, whileShown } from './watch'
+import { readSettings } from './settings'
+import { answerSubs } from './subs'
+import { PANE, whileShown } from './watch'
 
 /** The group summary's commands: the short name first, the original kept as an alias. */
 const SUMMARY_COMMANDS = ['subs', 'sub-sessions'] as const
@@ -202,54 +201,11 @@ async function roleChecked($: EngineInterface, now: Me, check: number) {
   await openOnce($, now.role, () => checksBegun() !== check)
 }
 
-// ---------- /subs ----------
-
 /** The person asks for the pane: it opens with its list read, unless it was turned off meanwhile. */
 async function showPane($: EngineInterface) {
   await refresh($).catch(() => undefined)
   const { role } = await whoIsThis($)
   if (await isPaneOn($)) openPane($, role)
-}
-
-/** The group as it is now, or outside any group the sessions that the list shows. */
-async function groupToTell($: EngineInterface, useFiles: boolean): Promise<Group> {
-  const now = await $.clock.now()
-  const group = await readGroup($, now, { useFiles })
-  if (group.me.role !== 'none') return group
-  // Read here, not taken from the list: that can be older.
-  const { views } = await readSessions($, now)
-
-  return { ...group, others: views.map(view => ({ ...fromTranscript(view, ''), at: now })) }
-}
-
-/** /subs off and /subs on, for every session. Answers what to tell the person. */
-async function switchPane($: EngineInterface, word: 'on' | 'off'): Promise<string> {
-  try {
-    await saveSetting($, 'pane', word === 'on')
-  } catch {
-    return `The pane could not be turned ${word}: the setting was not saved. Try /subs ${word} again.`
-  }
-  if (word === 'off') {
-    await closePane($).catch(() => undefined)
-    return 'The pane is off in every session. Turn it back on with /subs on.'
-  }
-  publishAgain($)
-  await showPane($)
-
-  return 'The pane is on.'
-}
-
-/** What /subs answers to the words after it. */
-async function answerSubs($: EngineInterface, args: string): Promise<string> {
-  const query = args.trim()
-  const word = query.toLowerCase()
-  if (word === 'on' || word === 'off') return switchPane($, word)
-  const isOn = await isPaneOn($)
-  if (query !== '') return namedText(await groupToTell($, isOn), query, await $.clock.now())
-  if (isOn) await showPane($)
-  const text = summaryText(await groupToTell($, isOn))
-
-  return isOn ? text : `${text}\n\nThe pane is off. Turn it on with /subs on.`
 }
 
 // ---------- the guard: registry and folders ----------
@@ -369,7 +325,11 @@ export const register: Register = on => {
   // desktop app handles it itself and never passes it to Claude Code.)
   for (const command of SUMMARY_COMMANDS) {
     // For the person alone: the model's context stays as it was.
-    on('command.run', { command }, async ($, e) => ({ text: await answerSubs($, e.args), isTextDisplayOnly: true }))
+    on('command.run', { command }, async ($, e) => {
+      const pane = { show: () => showPane($), close: () => closePane($) }
+
+      return { text: await answerSubs($, e.args, pane), isTextDisplayOnly: true }
+    })
   }
 
   // The skill's command registers this session as the master and runs the skill;
