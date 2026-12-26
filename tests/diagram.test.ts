@@ -243,7 +243,8 @@ test('a redraw carries animations on from the clock', () => {
   expect(markup).toContain(`class="pulse" style="animation-delay:-${NOW % 1500}ms"`)
   expect(/class="dot" style="[^"]*animation-delay:-250ms/.test(markup)).toBe(true)
   // One that starts a moment after the redraw's clock was read sets off now.
-  expect(markupOf({ dots: [{ ...dots[0]!, at: NOW + 40 }] })).toContain('animation-delay:-0ms')
+  // One that has yet to set off waits.
+  expect(markupOf({ dots: [{ ...dots[0]!, at: NOW + 40 }] })).toContain('animation-delay:40ms')
 })
 
 test('a dot runs from the sender to the receiver, with a count above one', () => {

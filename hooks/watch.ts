@@ -6,6 +6,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { Dot, Group, LiveStatus, Me } from '../types'
 import { GLIDE_MS } from './diagram'
+import { LOAD_MS } from './frames'
 import { fromTranscript, inGroup, parseStatus, settle } from './live'
 import { liveFileName } from './publish'
 import { liveDir, readUnpublished, type AppSessions, type Self, type Started } from './sessions'
@@ -23,6 +24,12 @@ const RECORDS_MS = 30_000
 const MAX_TRIES = 20
 /** A message older than this, when first seen, sets off no dot. */
 const MESSAGE_FRESH_MS = 5_000
+/** But one to a session that is still starting waits this long for it. */
+const STARTING_MS = 30_000
+/** A dot sets off this long after it was seen: by then the drawing with it is on show, even behind another. */
+export const DOT_WAIT_MS = 2 * LOAD_MS
+/** How long a dot stays with the group. */
+export const DOT_MS = DOT_WAIT_MS + GLIDE_MS
 /** A sub-session quiet for longer is left out. */
 const QUIET_MS = 24 * 60 * 60_000
 /** Nodes around the middle. */
@@ -97,9 +104,11 @@ type Reader = {
   records: Records | null
   /** Messages that set off a dot, under each id of their sender, and when they were sent. */
   sent: Map<string, number>
+  /** Fresh messages whose receiver is not there yet, by the same ids. */
+  unmet: Map<string, number>
   dots: Dot[]
 }
-const newReader = (): Reader => ({ files: new Map(), paneOnAt: 0, records: null, sent: new Map(), dots: [] })
+const newReader = (): Reader => ({ files: new Map(), paneOnAt: 0, records: null, sent: new Map(), unmet: new Map(), dots: [] })
 
 /** Lists the live folder, and reads the files that changed. A file or a call that fails leaves what was known. */
 async function readFiles($: EngineInterface, files: Reader['files']) {
@@ -245,18 +254,24 @@ function groupOf(reader: Reader, ownId: string, now: number): Omit<Group, 'dots'
 
 /** Sets off a dot for each message not seen before, and answers whether there was one. */
 function addDots(reader: Reader, members: LiveStatus[], now: number): boolean {
-  reader.dots = reader.dots.filter(dot => now - dot.at < GLIDE_MS)
+  reader.dots = reader.dots.filter(dot => now - dot.at < DOT_MS)
   for (const [key, at] of reader.sent) if (now - at > MESSAGE_FRESH_MS) reader.sent.delete(key)
+  for (const [key, at] of reader.unmet) if (now - at > STARTING_MS) reader.unmet.delete(key)
   let isAny = false
   for (const from of members) {
     for (const { id, direction, peer, at } of from.messages) {
-      if (direction !== 'sent' || peer === '' || now - at > MESSAGE_FRESH_MS) continue
+      if (direction !== 'sent' || peer === '') continue
       // The app id can come late, and a /clear changes the other.
       const keys = [from.id, from.appId].filter(Boolean).map(one => `${one}/${id}`)
+      if (now - at > MESSAGE_FRESH_MS && !keys.some(key => reader.unmet.has(key))) continue
       const isSeen = keys.some(key => reader.sent.has(key))
       const to = members.find(one => one.appId === peer)
+      if (!isSeen && to === undefined) for (const key of keys) reader.unmet.set(key, at)
       if (!isSeen && (to === undefined || to === from)) continue
-      for (const key of keys) reader.sent.set(key, at)
+      for (const key of keys) {
+        reader.sent.set(key, at)
+        reader.unmet.delete(key)
+      }
       if (isSeen || to === undefined) continue
       isAny = true
       // One that follows while a dot is on its way travels with it.

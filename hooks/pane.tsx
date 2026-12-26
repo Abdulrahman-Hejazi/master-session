@@ -6,6 +6,7 @@ import type { Elements, EngineInterface, On } from 'claude-code'
 
 import type { Group, LiveState, LiveStatus, WorkView } from '../types'
 import { GLIDE_MS, drawDiagram, sizeIn, type Placed, type Scene } from './diagram'
+import { LOAD_MS, framesAt, type Drawing, type Frames } from './frames'
 import { isAppId, stateText } from './live'
 import {
   STATE_COLOR,
@@ -22,7 +23,7 @@ import {
 } from './look'
 import { firstLine, foldersOf, progressOf, stepsOf } from './parse'
 import { saveSetting, type Settings } from './settings'
-import { PANE, watchGroup } from './watch'
+import { DOT_MS, DOT_WAIT_MS, PANE, watchGroup } from './watch'
 
 // Change a tag when that value's fields change: it declines what an
 // earlier version stored, which outlives a reload. register.tsx writes the
@@ -42,6 +43,9 @@ const refused = atom({ plugin: 'master-session', key: 'refused' } as const, null
 const motion = atom({ plugin: 'master-session', key: 'motion' } as const, { isOn: true, isReduced: false }, {
   shape: 'motion-1',
 })
+
+/** Counts the swaps: a drawing that has loaded takes the other's place by a redraw. */
+const swaps = atom({ plugin: 'master-session', key: 'swaps' } as const, 0, { shape: 'swaps-1' })
 
 const OPEN_TOOL = 'mcp__ccd_window__open_session_in'
 /** The app may ask the person first; silent for longer, it is taken not to answer. */
@@ -91,7 +95,7 @@ export function leaveDiagram($: EngineInterface) {
   if (diagram === undefined) return
   diagram.stop()
   diagram = undefined
-  drawn = undefined
+  dropFrames()
   keepDots()
   dotsEndAt = null
   // What it showed is old by the time the pane opens again.
@@ -139,7 +143,7 @@ async function show($: EngineInterface, now: Group, settings: Settings) {
   }
   if (diagram === undefined) return
   keepDots()
-  dotsEndAt = now.dots.length > 0 ? Math.max(...now.dots.map(dot => dot.at)) + GLIDE_MS + DOT_MARGIN_MS : null
+  dotsEndAt = now.dots.length > 0 ? Math.max(...now.dots.map(dot => dot.at)) + DOT_MS + DOT_MARGIN_MS : null
   await update($, group, () => now)
   await endDots($)
   // One that is gone does not open again by itself; one whose app id is known by now goes by that.
@@ -195,27 +199,56 @@ async function openSession($: EngineInterface, status: LiveStatus, target: 'focu
 // ---------- the diagram ----------
 
 type Table = Elements['desktop']
-type Drawing = ReturnType<typeof drawDiagram>
 
-/** What is on show: the drawing without its dots and its clock, to tell a change by, and the dots in it. */
-let drawn: { still: string; dots: string[]; source: string } | undefined
+/** The drawings in each size of the pane: two windows can show it at once. */
+const framesIn = new Map<string, Frames>()
+/** Sizes kept: dragging the pane's edge passes through many. */
+const MAX_SIZES = 4
+let swap: { cancel: () => void } | undefined
+
+function dropFrames() {
+  framesIn.clear()
+  swap?.cancel()
+  swap = undefined
+}
 
 /**
- * The drawing on show, or a new one when something in it changed or its last
- * dot is over. A new source starts its animations over.
+ * The drawings to show, and where the nodes are on the one on show. It stays
+ * as it is until something in it changes or its last dot is over: a new source
+ * starts its animations over.
  */
-function drawingOf(scene: Scene): Drawing {
+function drawingsOf($: EngineInterface, scene: Scene): { frames: Frames; layout: Drawing['layout'] } {
   // The layout is always this one: it holds the ids, which a /clear changes while the drawing stays.
   const { source, alt, layout } = drawDiagram({ ...scene, dots: [], now: 0 })
   const still = source + alt
-  const dots = scene.dots.filter(dot => scene.now - dot.at < GLIDE_MS).map(dot => JSON.stringify(dot))
-  const isOnShow =
-    drawn?.still === still &&
-    dots.every(dot => drawn?.dots.includes(dot)) &&
-    (dots.length > 0 || drawn.dots.length === 0)
-  if (drawn === undefined || !isOnShow) drawn = { still, dots, source: drawDiagram(scene).source }
+  const running = scene.dots.filter(dot => scene.now - dot.at < GLIDE_MS)
+  const dots = running.map(dot => JSON.stringify(dot))
+  const isCurrent = (drawing: Drawing) =>
+    drawing.still === still &&
+    dots.every(dot => drawing.dots.includes(dot)) &&
+    (dots.length > 0 || drawing.dots.length === 0)
+  const draw = (): Drawing => ({
+    source: drawDiagram(scene).source,
+    alt,
+    layout,
+    still,
+    dots,
+    endsAt: running.length > 0 ? Math.max(...running.map(dot => dot.at)) + GLIDE_MS : null,
+  })
 
-  return { source: drawn.source, alt, layout }
+  const size = `${scene.width}/${scene.zoom ?? 1}`
+  const frames = framesAt(scene.now, framesIn.get(size), isCurrent, draw)
+  framesIn.delete(size)
+  framesIn.set(size, frames)
+  for (const old of [...framesIn.keys()].slice(0, -MAX_SIZES)) framesIn.delete(old)
+  if (frames.next !== null) {
+    swap ??= $.clock.after(Math.max(0, frames.next.since + LOAD_MS - scene.now), () => {
+      swap = undefined
+      void update($, swaps, count => count + 1).catch(() => undefined)
+    })
+  }
+
+  return { frames, layout: isCurrent(frames.shown) ? layout : frames.shown.layout }
 }
 
 const COUNTED: LiveState[] = ['working', 'waiting', 'idle']
@@ -232,12 +265,13 @@ const LIVE_COLOR = { working: 'success', waiting: 'warning', idle: 'subtle' } as
 async function groupView($: EngineInterface, table: Table, now: Group, pane: { columns: number; rows: number }) {
   const { Box, Text, Button, Svg, Client } = table
   const { isOn, isReduced } = await read($, motion)
+  await read($, swaps)
   const { width, zoom } = sizeIn({ count: now.others.length, ...pane })
-  const { source, alt, layout } = drawingOf({
+  const { frames, layout } = drawingsOf($, {
     center: now.center,
     others: now.others,
     ownId: now.ownId ?? '',
-    dots: now.dots,
+    dots: now.dots.map(dot => ({ ...dot, at: dot.at + DOT_WAIT_MS })),
     motion: isReduced ? 'reduced' : isOn ? 'pulse' : 'still',
     width,
     zoom,
@@ -278,6 +312,20 @@ async function groupView($: EngineInterface, table: Table, now: Group, pane: { c
     )
   }
 
+  // Its Svg may not change while it is there, or the app loads it anew. Without a
+  // height the app gives it 150 pixels.
+  const hold = (drawing: Drawing, height: '100%' | number) => (
+    <Box position="absolute" top={0} left={0} width="100%" height={height} overflow="hidden">
+      <Svg
+        source={drawing.source}
+        alt={drawing.alt}
+        width={Math.round(drawing.layout.width * zoom)}
+        height={Math.round(drawing.layout.height * zoom)}
+        isInteractive
+      />
+    </Box>
+  )
+
   return (
     <Box flexDirection="column" gap={1}>
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
@@ -292,16 +340,13 @@ async function groupView($: EngineInterface, table: Table, now: Group, pane: { c
         <Text dimColor>{countLine(now.others)}</Text>
         <Client key={LESS_MOTION} module="./motion.tsx" width={1} height={1} />
       </Box>
-      {/* The drawing is all that is in it: the spots are measured against it. Without a
-          height the app gives it 150 pixels. */}
+      {/* An empty picture gives it the drawing's size: the drawings lie in it, and the spots
+          are measured against it. */}
       <Box mono flexDirection="column" alignSelf="center">
-        <Svg
-          source={source}
-          alt={alt}
-          width={Math.round(layout.width * zoom)}
-          height={Math.round(layout.height * zoom)}
-          isInteractive
-        />
+        <Svg source={CLEAR} alt="" width={Math.round(layout.width * zoom)} height={Math.round(layout.height * zoom)} />
+        {hold(frames.shown, '100%')}
+        {/* The app loads only what is in sight: a sliver of it, where the drawing is empty. */}
+        {frames.next && hold(frames.next.drawing, 0.1)}
         {nodes.map(spot)}
       </Box>
       <Text dimColor wrap="wrap">Click a session to see its details.</Text>
@@ -314,7 +359,7 @@ async function groupView($: EngineInterface, table: Table, now: Group, pane: { c
 async function detailsView($: EngineInterface, table: Table, now: Group, status: LiveStatus, columns: number) {
   const { Box, Text, Button, Progress } = table
   // The diagram that comes back is a new one: no dot of this one may run again.
-  drawn = undefined
+  dropFrames()
   const isRefused = sessionAt(now, await read($, refused)) === status
   const isOver = status.state === 'idle'
   const { done, total } = progressOf(status.steps, isOver)

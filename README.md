@@ -121,7 +121,8 @@ working session that shows no sign of life for 3 minutes, because it crashed for
 idle too, and so does one that needs your OK or has a question after 10 minutes, for example when
 the app was closed.
 
-A dot gliding along a line for a second is a message from one session to another. Several sent
+A dot gliding along a line for a second is a message from one session to another. The task a session
+is started with counts as one, and so does its report when a turn ends. Several sent
 together travel as one dot with their number on it. Between two sub-sessions a dashed line shows
 for as long as the dot. The session that gets the message says `1 queued` while the message waits,
 `Processing` while it works after taking it in, and `Took 14s` when that turn is over, unless it

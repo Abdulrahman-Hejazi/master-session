@@ -53,6 +53,10 @@ seconds, with every task list always expanded.
   real times are written on the receiving node: `1 queued` while it waits, `Processing` once taken
   in, then `Took 14s`. These words change on events; no clock ticks on screen.
 - Between two sub-sessions, a dashed line appears for the length of the glide.
+- The task a session is started with is a message to it, and the end of its turn, which the app reports
+  to the session that started it, is one back. Found in the first real try: most groups send no others.
+- A changed drawing loads for 0.4 seconds behind the one on show, then takes its place. A dot sets off
+  0.8 seconds after it is seen, when its drawing is sure to be on show.
 - Messages between the same two sessions sent within a second travel as one dot with a count.
 - **Only unarchived sessions show, the master included.** Archiving one removes its node, its lines and its
   details view; unarchiving brings it back. As today, it shows up to 12 sessions and drops sub-sessions

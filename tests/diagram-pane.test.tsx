@@ -2,6 +2,7 @@ import type { ClientSurface, RenderSurface } from 'claude-code'
 import { expect, test, type FoundElement } from 'claude-code/testing'
 
 import { place } from '../hooks/diagram'
+import { LOAD_MS } from '../hooks/frames'
 import Motion from '../hooks/motion'
 import { liveFileName } from '../hooks/publish'
 import type { LiveMessage, LiveStatus, PlanStep, Touch } from '../types'
@@ -104,7 +105,11 @@ async function shown($: Engine, at: At): Promise<Ui> {
 
 const textsOf = async (ui: Pick<Ui, 'findAll'>) => (await ui.findAll({ type: 'Text' })).map(one => one.text)
 const isSaid = async (ui: Pick<Ui, 'findAll'>, text: string) => (await textsOf(ui)).includes(text)
-const svgOf = async (ui: Ui) => (await ui.find({ type: 'Svg' }))?.props as { source: string; alt: string } | undefined
+type Drawn = { source: string; alt: string; width?: number; height?: number }
+/** The drawings in the pane: the one on show, and while it loads the one that follows. */
+const drawingsOf = async (ui: Ui) =>
+  (await ui.findAll({ type: 'Svg' })).filter(one => one.props.isInteractive).map(one => one.props as Drawn)
+const svgOf = async (ui: Ui): Promise<Drawn | undefined> => (await drawingsOf(ui))[0]
 const nodesOf = async (ui: Ui) =>
   (await ui.findAll({ type: 'Button' })).filter(one => one.key?.startsWith('node:'))
 const dotsOf = async (ui: Ui) => ((await svgOf(ui))?.source.match(/class="dot"/g) ?? []).length
@@ -144,9 +149,7 @@ test('the group shows as a diagram, in words too, with a count and the motion sw
   const at = masterWorld(on)
   const ui = await shown($, at)
 
-  const svg = await ui.find({ type: 'Svg' })
-  expect(svg?.props.isInteractive).toBe(true)
-  const alt = String(svg?.props.alt)
+  const alt = String((await svgOf(ui))?.alt)
   expect(alt).toContain('Master platform, this session: ')
   expect(alt).toContain('billing-api: Working, 2 of 5 steps done.')
   expect(alt).toContain('auth-service: Needs your OK.')
@@ -162,7 +165,8 @@ test('each node has a button over it, named, that reaches its right and bottom e
   const parent = (await ui.findAll({ type: 'Box' })).find(
     one => (one.children[0] as FoundElement | undefined)?.type === 'Svg',
   )
-  const [, ...spots] = (parent?.children ?? []) as FoundElement[]
+  // After the picture that gives the size, and the drawing.
+  const [, , ...spots] = (parent?.children ?? []) as FoundElement[]
   const viewBox = /viewBox="0 0 (\d+) (\d+)"/.exec((await svgOf(ui))?.source ?? '')
   const [width, height] = [Number(viewBox?.[1]), Number(viewBox?.[2])]
   const { center, nodes } = place(SIX.map(one => one.id), width)
@@ -211,6 +215,47 @@ test('the drawing grows with the pane, and each button is as big as its circle',
   expect(await seen(46, 46)).toBeLessThanOrEqual(322)
   // Narrower than the smallest drawing, it is made smaller as a whole.
   expect(await seen(36, 46)).toBeLessThanOrEqual(252)
+  await ui.unmount()
+})
+
+test('a changed drawing loads behind the one on show, and only then takes its place', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  const [first, ...none] = await drawingsOf(ui)
+  expect(none).toEqual([])
+
+  at.app.publish({ ...API, steps: steps('completed', 'completed', 'completed', 'pending', 'pending') })
+  await at.clock.advance(500)
+  const [still, next, ...more] = await drawingsOf(ui)
+  // Were anything of it to change, the app would load it anew too.
+  expect(still).toEqual(first)
+  expect(next?.source).toContain('3/5')
+  expect(more).toEqual([])
+
+  // A further change waits its turn.
+  at.app.publish({ ...API, steps: steps('completed', 'completed', 'completed', 'completed', 'pending') })
+  await at.clock.advance(LOAD_MS)
+  expect((await drawingsOf(ui))[0]).toEqual(next)
+  await at.clock.advance(500 + LOAD_MS)
+  const last = await drawingsOf(ui)
+  expect(last).toHaveLength(1)
+  expect(last[0]?.source).toContain('4/5')
+  await ui.unmount()
+})
+
+test('the drawing that loads is out of sight, and the one on show covers its place', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  at.app.publish({ ...API, state: 'idle' })
+  await at.clock.advance(500)
+  const holds = (await ui.findAll({ type: 'Box' })).filter(one => {
+    const [child] = one.children as FoundElement[]
+    return child?.type === 'Svg' && child.props.isInteractive
+  })
+  expect(holds.map(one => one.props)).toEqual([
+    expect.objectContaining({ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', overflow: 'hidden' }),
+    expect.objectContaining({ position: 'absolute', top: 0, left: 0, width: '100%', height: 0.1, overflow: 'hidden' }),
+  ])
   await ui.unmount()
 })
 
@@ -374,6 +419,7 @@ test('the motion button saves the setting and stills the pulse', async ($, on) =
 
   await ui.press({ key: 'motion' })
   expect((await ui.find({ key: 'motion' }))?.text).toBe('Motion: off')
+  await at.clock.advance(LOAD_MS)
   expect(await isPulsing()).toBe(false)
   expect(saved).toEqual([false])
 
@@ -415,6 +461,7 @@ test('less motion in the system wins over the switch', async ($, on) => {
   const ui = await shown($, at)
   await ui.setMotionReduced(true)
   expect((await ui.find({ key: 'motion' }))?.text).toBe('Motion: off (system setting)')
+  await at.clock.advance(LOAD_MS)
   expect((await svgOf(ui))?.source).not.toContain('class="pulse"')
   await ui.press({ key: 'motion' })
   expect((await ui.find({ key: 'motion' }))?.text).toBe('Motion: off (system setting)')
@@ -576,12 +623,12 @@ test('a run of dots is drawn, and once the last is over one drawing without them
   const ui = await shown($, at)
   const messages = [sent(at.clock.now(), appOf('infra'))]
   at.app.publish({ ...API, messages })
-  await at.clock.advance(500)
+  await at.clock.advance(500 + LOAD_MS)
   expect(await dotsOf(ui)).toBe(1)
 
   messages.push(sent(at.clock.now(), appOf('web-app')))
   at.app.publish({ ...API, messages })
-  await at.clock.advance(500)
+  await at.clock.advance(200 + LOAD_MS)
   const both = (await svgOf(ui))?.source
   expect(await dotsOf(ui)).toBe(2)
   // The first is over: no drawing for it alone.
@@ -589,7 +636,7 @@ test('a run of dots is drawn, and once the last is over one drawing without them
   await ui.redraw({ ...PANE.props, isFocused: true })
   expect((await svgOf(ui))?.source).toBe(both)
 
-  await at.clock.advance(600)
+  await at.clock.advance(1_000 + LOAD_MS)
   const after = (await svgOf(ui))?.source
   expect(await dotsOf(ui)).toBe(0)
   expect(after).toContain('class="pulse"')
@@ -617,7 +664,7 @@ for (const isAskedAnew of [true, false]) {
     const at = masterWorld(on)
     let ui = await shown($, at)
     at.app.publish({ ...API, messages: [sent(at.clock.now(), appOf('infra'))] })
-    await at.clock.advance(500)
+    await at.clock.advance(500 + LOAD_MS)
     const gliding = (await svgOf(ui))?.source
     expect(await dotsOf(ui)).toBe(1)
 
@@ -838,10 +885,10 @@ test('a message does not fly twice when the person leaves the session and comes 
   const at = masterWorld(on)
   const ui = await shown($, at)
   at.app.publish({ ...API, messages: [sent(at.clock.now(), appOf('infra'))] })
-  await at.clock.advance(500)
+  await at.clock.advance(500 + LOAD_MS)
   expect(await dotsOf(ui)).toBe(1)
   leave(at)
-  await at.clock.advance(2_000)
+  await at.clock.advance(3_000)
   comeBack(at)
   for (let looks = 0; looks < 3; looks += 1) {
     await at.clock.advance(500)

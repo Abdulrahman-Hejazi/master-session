@@ -42,6 +42,8 @@ const endTurn = async ($: Engine, reason: 'answer' | 'aborted' | 'error' = 'answ
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: reason === 'aborted', turnId: 't1', reason })
   await state($, 'idle')
 }
+/** Its record of messages without its own reports, which go out as its turns end. */
+const receivedIn = (at: World) => at.last().messages.filter(one => one.direction === 'received')
 const liveFiles = (at: World) => [...at.disk.keys()].filter(path => path.startsWith(LIVE))
 const call = ($: Engine, tool: string, args: Record<string, unknown> = {}) =>
   $.tool.call({ tool, ...args } as Parameters<typeof $.tool.call>[0])
@@ -105,14 +107,14 @@ test('a message that starts a turn is queued, taken in, and timed to the end of 
   const text = envelope(PEER, 'Is the port free?')
   await receive($, text)
   await at.clock.advance(1_000)
-  const [queued] = at.last().messages
+  const [queued] = receivedIn(at)
   expect(queued).toMatchObject({ direction: 'received', peer: PEER, at: T0 + 6_000 })
   expect(queued?.takenAt).toBe(undefined)
 
   await append($, 'prompt', `Another Claude session sent a message:\n${text}`)
   await startTurn($, `Another Claude session sent a message:\n${text}`)
   await at.clock.advance(14_000)
-  expect(at.last().messages).toMatchObject([{ at: T0 + 6_000, takenAt: T0 + 7_000 }])
+  expect(receivedIn(at)).toMatchObject([{ at: T0 + 6_000, takenAt: T0 + 7_000 }])
 
   await endTurn($)
   await at.clock.advance(1_000)
@@ -135,7 +137,7 @@ test('a turn that starts with a message takes it in even when its row was not se
   await endTurn($)
   await at.clock.advance(1_000)
 
-  expect(at.last().messages).toMatchObject([{ takenAt: T0 + 1_000 }])
+  expect(receivedIn(at)).toMatchObject([{ takenAt: T0 + 1_000 }])
   expect(at.last().tookMs).toBe(3_000)
 })
 
@@ -170,7 +172,7 @@ test('one row can carry several messages', async ($, on) => {
   await append($, 'prompt', `${envelope(PEER, 'one')}\n${envelope(PEER, 'two')}`)
   await at.clock.advance(1_000)
 
-  expect(at.last().messages.filter(one => one.takenAt === undefined)).toEqual([])
+  expect(receivedIn(at).filter(one => one.takenAt === undefined)).toEqual([])
 })
 
 test('a message still marked queued when the session rests after a later turn was taken in', async ($, on) => {
@@ -186,7 +188,7 @@ test('a message still marked queued when the session rests after a later turn wa
   await at.clock.advance(1_000)
 
   // The second came during the turn: it may still be waiting for the next one.
-  expect(at.last().messages.map(one => one.takenAt !== undefined)).toEqual([true, false])
+  expect(receivedIn(at).map(one => one.takenAt !== undefined)).toEqual([true, false])
 })
 
 test("the person's own remote prompts and a subagent's reports are not messages between sessions", async ($, on) => {
@@ -279,6 +281,36 @@ test('sent messages are recorded once delivered, and no text is ever written', a
   ])
   expect(new Set(messages.map(one => one.id)).size).toBe(4)
   expect(at.writes.some(one => one.text.includes('SECRET'))).toBe(false)
+})
+
+test('the task given to a session it starts is a message to it', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  at.toolResult = {
+    result: [{ type: 'text', text: `Started session "x" (session_id: ${PEER}, name: x). It runs on its own.` }],
+    text: `Started session "x" (session_id: ${PEER}, name: x). It runs on its own.`,
+  }
+  await call($, 'mcp__ccd_session__start_session', { title: 'x', prompt: 'SECRET' })
+  // A card the person has yet to press started nothing.
+  at.toolResult = { result: 'Proposed "y" (task_id: task_1).', text: 'Proposed "y" (task_id: task_1).' }
+  await call($, 'mcp__ccd_session__start_session', { title: 'y', prompt: 'SECRET' })
+  await at.clock.advance(1_000)
+  expect(at.last().messages.map(one => [one.direction, one.peer])).toEqual([['sent', PEER]])
+  expect(at.writes.some(one => one.text.includes('SECRET'))).toBe(false)
+})
+
+test('the end of its turn is a report to the session that started it', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await endTurn($)
+  await at.clock.advance(1_000)
+  expect(at.last().messages.map(one => [one.direction, one.peer])).toEqual([['sent', GROUP]])
+
+  // One that was stopped reports nothing.
+  await startTurn($)
+  await endTurn($, 'aborted')
+  await at.clock.advance(1_000)
+  expect(at.last().messages).toHaveLength(1)
 })
 
 test("a sender is read from the message's envelope, never from its text", async ($, on) => {

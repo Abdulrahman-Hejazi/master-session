@@ -251,7 +251,7 @@ const circleOf = (kind: string, node: Placed, r: number, style = '') =>
   `<circle class="${kind}"${style} cx="${node.x}" cy="${node.y}" r="${r}"/>`
 
 /** An animation's place in its run, as an element's style. */
-const styled = (gone: number, more = '') => ` style="${more}animation-delay:-${gone}ms"`
+const styled = (gone: number, more = '') => ` style="${more}animation-delay:${-gone}ms"`
 
 /** The lines and the dots on them; a dot that is over or leads nowhere is left out. */
 function traffic(scene: Scene, layout: Layout): { lines: string[]; dots: string[] } {
@@ -265,7 +265,8 @@ function traffic(scene: Scene, layout: Layout): { lines: string[]; dots: string[
   for (const dot of scene.dots) {
     const from = nodeAt.get(dot.from)
     const to = nodeAt.get(dot.to)
-    const gone = Math.max(0, scene.now - dot.at)
+    // Below 0 for a dot that has yet to set off.
+    const gone = scene.now - dot.at
     if (!from || !to || from === to || gone >= GLIDE_MS) continue
     if (from === middle || to === middle) {
       const node = from === middle ? to : from

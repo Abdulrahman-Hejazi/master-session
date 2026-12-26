@@ -20,6 +20,12 @@ Checked 2026-12-26 in the desktop app (Claude Code 2.1.358, Windows, 6 logical c
   picture, sized in pixels like its circle, not a Box sized in cells.
 - **`bodyColumns` and `bodyRows` tell the pane's size** well enough to choose the drawing's: a column was
   about 7.8 pixels.
+- **The app swaps a changed `isInteractive` Svg without waiting for the new one to load**, so each change
+  blinked: 12 changes gave 24 blank frames with the app's own swap code in Edge. An Svg whose props and
+  place among its parents stay the same is kept. So the old one stays while the new one loads out of
+  sight: no blank frames, also with 5 of 6 cores busy (2 with a second browser on top).
+- **Most groups never use the message tool.** A task goes with `start_session`, and the app reports the
+  end of a turn by itself. Both set off a dot now.
 
 ## Answers
 

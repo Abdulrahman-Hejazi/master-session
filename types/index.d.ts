@@ -105,6 +105,8 @@ declare module 'claude-code' {
       /** The session the app would not open, named as in `opened`. */
       refused: Shaped<string | null>
       motion: Shaped<Motion>
+      /** How many drawings took another's place: each asks for a redraw. */
+      swaps: Shaped<number>
     }
   }
 }

@@ -329,8 +329,11 @@ test('a new sent message is one dot, from when it is first seen, for the length 
   at.publish({ id: 'web', title: 'web-app', messages: [message], state: 'working' })
   await at.clock.advance(500)
   at.publish({ id: 'web', title: 'web-app', messages: [message], state: 'waiting', why: 'question' })
-  await at.clock.advance(1_000)
-  expect(groups.map(group => group.dots.map(dot => dot.at))).toEqual([[seenAt], [seenAt], []])
+  await at.clock.advance(1_500)
+  expect(groups.map(group => group.dots.map(dot => dot.at)).slice(0, 2)).toEqual([[seenAt], [seenAt]])
+  at.publish({ id: 'web', title: 'web-app', messages: [message], state: 'idle' })
+  await at.clock.advance(500)
+  expect(groups.at(-1)?.dots).toEqual([])
   stop()
 })
 
@@ -364,15 +367,15 @@ test('a message sets off one dot, though its session learns its app id or clears
   const { groups, stop } = await watch($, at)
   const messages = [sent(at.clock.now(), MASTER)]
   at.publish({ id: 'billing', appId: '', title: 'billing-api', messages })
-  await at.clock.advance(1_500)
+  await at.clock.advance(2_000)
   expect(groups.flatMap(group => group.dots)).toHaveLength(1)
 
   // Its file moves to the new name.
   at.disk.remove(`${at.live}/billing.json`)
   at.publish({ id: 'billing', appId: APP, title: 'billing-api', messages })
-  await at.clock.advance(1_500)
+  await at.clock.advance(2_000)
   at.publish({ id: 'billing-2', appId: APP, title: 'billing-api', messages })
-  await at.clock.advance(1_500)
+  await at.clock.advance(2_000)
   expect(groups).toHaveLength(3)
   expect(groups.slice(1).flatMap(group => group.dots)).toEqual([])
   stop()
@@ -398,6 +401,26 @@ test('messages that are old, already seen or for nobody in the group give no dot
   at.publish({ id: 'web', title: 'web-app', messages: [...messages, sent(now + 1_000, MASTER, 'new')] })
   await at.clock.advance(3_000)
   expect(groups).toHaveLength(1)
+  stop()
+})
+
+test('a message to a session that is still starting sets off its dot once that one is there', async (_, on) => {
+  const { $, at } = host(on)
+  masterWithSub(at)
+  const { groups, stop } = await watch($, at)
+  const messages = [sent(at.clock.now(), APP)]
+  at.publish({ id: OWN, appId: MASTER, role: 'master', title: 'platform', messages })
+  await at.clock.advance(12_000)
+  expect(groups).toEqual([])
+
+  at.publish({ id: 'billing', appId: APP, title: 'billing-api' })
+  await at.clock.advance(500)
+  expect(groups.at(-1)?.dots).toEqual([{ from: OWN, to: 'billing', count: 1, at: at.clock.now() }])
+  at.publish({ id: 'billing', appId: APP, title: 'billing-api', state: 'working' })
+  await at.clock.advance(20_000)
+  at.publish({ id: 'billing', appId: APP, title: 'billing-api', state: 'idle' })
+  await at.clock.advance(500)
+  expect(groups.at(-1)?.dots).toEqual([])
   stop()
 })
 

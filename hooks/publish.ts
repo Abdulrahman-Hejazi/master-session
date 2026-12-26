@@ -38,6 +38,8 @@ const FILE_KEEP_MS = 24 * 60 * 60_000
 
 const SEND_TOOL = 'mcp__ccd_session_mgmt__send_message'
 const START_TOOL = 'mcp__ccd_session__start_session'
+/** The app id in that tool's answer. */
+const STARTED = /\(session_id: (local_[0-9a-f-]{36})\b/
 
 type SessionStartSource = 'startup' | 'resume' | 'clear' | 'compact' | 'fork'
 
@@ -516,6 +518,8 @@ export function hookPublisher(on: Parameters<Register>[0]): void {
       note($, now => {
         talk.endReason = reason
         if (reason === 'answer') talk.isPlanSettled = true
+        // The app reports the end of its turn to the session that started this one.
+        if (reason === 'answer' && me.startedIn) addMessage('sent', me.startedIn, now)
         talk.tookMs = turnTook.at === null ? null : now - turnTook.at
         turnTook = { count: 0, at: null }
         // A short turn can end before the check it began: that one says if another is due.
@@ -613,8 +617,11 @@ export function hookPublisher(on: Parameters<Register>[0]): void {
       const peer = peerOf(args.session_id)
       onceDone(passed, ran => {
         if (ran.deny !== undefined || ran.isError) return
-        if (tool === SEND_TOOL) noteSent($, peer)
-        else checkRole($)
+        if (tool === SEND_TOOL) return noteSent($, peer)
+        // The task it was given is the first message to it. A card yet to be pressed started none.
+        const started = STARTED.exec(ran.text ?? '')?.[1]
+        if (started !== undefined) noteSent($, started)
+        checkRole($)
       })
     })
   })
