@@ -4,8 +4,13 @@ import type { LiveState, LiveStatus, PlanStep, Role, WaitReason, WorkView } from
 import { stateOf } from './look'
 import { stepsOf } from './parse'
 
+/** Whether this is an app session's id: a message's address and a status file can hold anything. */
+export const isAppId = (id: unknown): id is string => typeof id === 'string' && /^local_[\w-]+$/.test(id)
+
 /** A working session silent this long (no refresh of its file) shows as idle. */
 export const STALE_MS = 180_000
+/** One that waits for an OK or an answer keeps its state for longer: the person may be away. */
+export const WAIT_STALE_MS = 10 * 60_000
 
 /** What a waiting session asks for; anything not named here is an approval. */
 const QUESTIONS = ['input needed', 'dialog open', 'goal proposal']
@@ -33,9 +38,20 @@ export function deriveState(now: {
   return { state: 'idle', why: null }
 }
 
-/** A working session that went silent (it crashed, or the computer slept) is idle. */
+/**
+ * How long a state holds without a sign of life, or null when its turn is over:
+ * then the session gives none, and an error or steps left stay as they are.
+ */
+export function holdsFor({ state, why }: Pick<LiveStatus, 'state' | 'why'>): number | null {
+  if (state === 'working') return STALE_MS
+
+  return why === 'approval' || why === 'question' ? WAIT_STALE_MS : null
+}
+
+/** A session in the middle of a turn that went silent (it crashed, was closed, or the computer slept) is idle. */
 export function settle(status: LiveStatus, now: number): LiveStatus {
-  if (status.state !== 'working' || now - status.at < STALE_MS) return status
+  const limit = holdsFor(status)
+  if (limit === null || now - status.at < limit) return status
 
   return { ...status, state: 'idle', why: null }
 }

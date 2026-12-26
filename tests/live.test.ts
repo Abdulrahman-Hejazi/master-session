@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import {
   STALE_MS,
+  WAIT_STALE_MS,
   deriveState,
   fromTranscript,
   inGroup,
@@ -100,8 +101,19 @@ test('a silent working session settles to idle, and nothing else changes', () =>
   const stale = settle(working, working.at + STALE_MS + 1)
   expect([stale.state, stale.why]).toEqual(['idle', null])
   expect(settle(working, working.at + STALE_MS - 1)).toBe(working)
-  const waiting = status({ state: 'waiting', why: 'approval' })
-  expect(settle(waiting, waiting.at + 10 * STALE_MS)).toBe(waiting)
+})
+
+test('one that waits for an OK or an answer settles after 10 silent minutes, one whose turn is over never', () => {
+  expect(WAIT_STALE_MS).toBe(10 * 60_000)
+  for (const why of ['approval', 'question'] as const) {
+    const waiting = status({ state: 'waiting', why })
+    expect(settle(waiting, waiting.at + WAIT_STALE_MS - 1)).toBe(waiting)
+    expect(settle(waiting, waiting.at + WAIT_STALE_MS)).toEqual({ ...waiting, state: 'idle', why: null })
+  }
+  for (const why of ['error', 'steps'] as const) {
+    const over = status({ state: 'waiting', why, steps: LEFT })
+    expect(settle(over, over.at + 100 * WAIT_STALE_MS)).toBe(over)
+  }
 })
 
 test('a status record is read back only when every field has its type', () => {

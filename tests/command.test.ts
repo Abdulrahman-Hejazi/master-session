@@ -177,6 +177,10 @@ const AS_WRITTEN = [
   ['ends in \\', 'ends in \\\\'],
   ['<b>x</b> <3', String.raw`\<b>x\</b> \<3`],
   ['a\u202egpj.exe\u202c \u2066b\u2069\u200f', 'agpj.exe b'],
+  // Only an & that starts an entity is one.
+  ['&lt;b&gt; &amp; &#60;', String.raw`\&lt;b\&gt; \&amp; \&#60;`],
+  ['a&#x202e;gpj.exe', String.raw`a\&#x202e;gpj.exe`],
+  ['R&D & Q&A; a&b', String.raw`R&D & Q\&A; a&b`],
 ] as const
 
 test('what another session wrote is drawn as it was written, wherever it is printed', async () => {

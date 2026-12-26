@@ -56,7 +56,7 @@ const labelOf = (x: number, y: number, r: number, width: number, isAbove: boolea
 
 /**
  * Places the sessions in rows of two on an ellipse around the middle, an odd
- * one alone at the top. Sorted by id, so a new order moves nothing.
+ * one alone at the top. Sorted by what names them, so a new order moves nothing.
  */
 export function place(ids: string[], width: number): Layout {
   const middle = Math.round(width / 2)
@@ -298,8 +298,14 @@ const noMaster = (node: Placed) => ({
 /** The group's drawing, the same in words, and where each session is in it. */
 export function drawDiagram(scene: Scene): { source: string; alt: string; layout: Layout } {
   const { center, others } = scene
-  const placed = place(others.map(one => one.id), scene.width)
-  const layout: Layout = { ...placed, center: { ...placed.center, id: center?.id ?? '' } }
+  // Placed by app id, which a /clear keeps, and named by the conversation's own.
+  const idOf = new Map(others.map(one => [one.appId || one.id, one.id]))
+  const placed = place([...idOf.keys()], scene.width)
+  const layout: Layout = {
+    ...placed,
+    center: { ...placed.center, id: center?.id ?? '' },
+    nodes: placed.nodes.map(node => ({ ...node, id: idOf.get(node.id) ?? node.id })),
+  }
   const { width, height } = layout
 
   const { lines, dots } = traffic(scene, layout)

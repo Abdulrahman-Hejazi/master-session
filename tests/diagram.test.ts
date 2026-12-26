@@ -114,6 +114,25 @@ test('the same sessions in another order keep their places', () => {
   expect(place(['c', 'a', 'b'], 360)).toEqual(place(['a', 'b', 'c'], 360))
 })
 
+test('each session keeps its place over a /clear, which changes its id', () => {
+  const others = [api, web, infra]
+  /** Where each app session's node is. */
+  const spots = (now: LiveStatus[]) =>
+    new Map(drawDiagram(scene({ others: now })).layout.nodes.map(({ id, x, y }) => [now.find(one => one.id === id)?.appId, [x, y]]))
+  const before = spots(others)
+  expect(before.size).toBe(3)
+  for (const cleared of others) {
+    for (const id of ['0-first', 'zz-last']) {
+      expect(spots(others.map(one => (one === cleared ? { ...one, id } : one)))).toEqual(before)
+    }
+  }
+})
+
+test('without an app id a session is placed by its id', () => {
+  const others = ['c', 'a', 'b'].map(id => status(id, { appId: '' }))
+  expect(drawDiagram(scene({ others })).layout.nodes.map(node => node.id)).toEqual(['a', 'b', 'c'])
+})
+
 test('up to 8 sessions share one height, and it grows from 9 on', () => {
   const reach = (length: number) => {
     const layout = place(idsOf(length), 360)

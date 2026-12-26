@@ -7,7 +7,7 @@
 import type { EngineInterface, Register, SessionState, TurnCompleteReason } from 'claude-code'
 
 import type { LiveMessage, LiveStatus, Me, PlanStep, Touch } from '../types'
-import { deriveState, parseStatus } from './live'
+import { deriveState, holdsFor, isAppId, parseStatus } from './live'
 import {
   HEAD_PROMPTS,
   addFinished,
@@ -24,7 +24,7 @@ import { findMe, liveDir, ownTranscript, readAgents } from './sessions'
 import { readSettings } from './settings'
 
 const WRITE_GAP_MS = 1_000
-/** A working session writes this often without any change, so readers know it is alive. */
+/** A session that works, or waits for an OK or an answer, writes this often without any change: readers know it is alive. */
 const REFRESH_MS = 60_000
 /** A write that failed is tried again after this long, then after twice as long each time, up to the longest. */
 const RETRY_MS = 2_000
@@ -159,8 +159,7 @@ function addMessage(direction: LiveMessage['direction'], peer: string, at: numbe
 }
 
 /** A session's app id as a message names it; any other address is not one. */
-const peerOf = (address: unknown) =>
-  typeof address === 'string' && /^local_[\w-]+$/.test(address) ? address : ''
+const peerOf = (address: unknown) => (isAppId(address) ? address : '')
 
 /**
  * How many other sessions' messages a text holds: a row can carry several, each
@@ -222,7 +221,7 @@ async function findRole($: EngineInterface, isSure: boolean, check: number) {
     settleRole($, found, isSure)
     onChecked({ role: me.role, groups: me.groups }, check)
   } finally {
-    if (me.role === 'sub' && !me.hasMaster) masterRetry = $.clock.after(MASTER_RETRY_MS, () => void retryMaster($))
+    if (me.role === 'sub' && !me.hasMaster) retryMasterLater($)
   }
 }
 
@@ -239,15 +238,24 @@ function settleRole($: EngineInterface, found: Self, isSure: boolean) {
     ...found,
     appId: found.appId || me.appId,
     title: found.title || me.title,
-    // Until the app lists a new conversation, a report that opens it could pass for a brief.
+    // Until the app lists a new conversation, its first prompt says less than what is known already.
     startedIn: isEarly || found.startedIn === undefined ? me.startedIn : found.startedIn,
   }
   changed($)
 }
 
+function retryMasterLater($: EngineInterface) {
+  masterRetry = $.clock.after(MASTER_RETRY_MS, () => void retryMaster($).catch(() => undefined))
+}
+
+/** Looks again, or while the pane is off, or that cannot be read, asks again later. */
 async function retryMaster($: EngineInterface) {
-  if ((await readSettings($)).pane) return checkRole($)
-  masterRetry = $.clock.after(MASTER_RETRY_MS, () => void retryMaster($))
+  const isOn = await readSettings($).then(
+    ({ pane }) => pane,
+    () => false,
+  )
+  if (isOn) checkRole($)
+  else retryMasterLater($)
 }
 
 /** For a change of the registry, which is written before this is called. */
@@ -275,7 +283,7 @@ function changed($: EngineInterface) {
   isWriteDue = true
   const run = () => {
     isWriteDue = false
-    writes = writes.then(() => tryWrite($))
+    writes = writes.then(() => tryWrite($)).catch(() => undefined)
   }
   $.clock
     .now()
@@ -360,7 +368,8 @@ async function write($: EngineInterface, isRefresh: boolean) {
   if (status.at < paneOnAt) status = await statusNow($, await $.clock.now())
   // It left its group while this was being read.
   if (status.role === 'none') return
-  if (status.state !== 'working') {
+  const isUnderway = holdsFor(status) !== null
+  if (!isUnderway) {
     refresh?.cancel()
     refresh = undefined
   } else if (refresh === undefined) keepFresh($)
@@ -372,7 +381,7 @@ async function write($: EngineInterface, isRefresh: boolean) {
   const before = written.path
   // Until it lands, nothing is known to be on disk: the next try writes again.
   written = { path: before, text: '', at: 0 }
-  if (status.state === 'working') keepFresh($)
+  if (isUnderway) keepFresh($)
   await $.fs.write(path, JSON.stringify(status))
   written = { path, text, at: status.at }
   // The app session's id was learned late, or the conversation changed: one file a session.

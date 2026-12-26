@@ -445,6 +445,21 @@ test('open session asks the app to focus a session this one started, and to spli
   await ui.unmount()
 })
 
+test('an app id of another form than the app gives is not handed to it', async ($, on) => {
+  const odd = ['local_', 'local_a b', 'web', 'local_x\n'].map((appId, index) => sub(`odd-${index}`, { appId }))
+  const at = masterWorld(on, [API, ...odd])
+  const ui = await shown($, at)
+  for (const { id } of odd) {
+    await ui.press({ key: `node:${id}` })
+    expect(await isSaid(ui, id)).toBe(true)
+    expect(await ui.find({ key: 'open-session' })).toBe(undefined)
+    await ui.press({ key: 'back' })
+  }
+  await ui.press({ key: 'node:billing-api' })
+  expect(await ui.find({ key: 'open-session' })).toBeDefined()
+  await ui.unmount()
+})
+
 const FAILURES: [string, () => Promise<unknown>][] = [
   ['a refusal', async () => ({ deny: 'No' })],
   ['an error', async () => ({ result: 'Not on screen', isError: true })],

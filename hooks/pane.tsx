@@ -6,7 +6,7 @@ import type { Elements, EngineInterface, On } from 'claude-code'
 
 import type { Group, LiveState, LiveStatus, WorkView } from '../types'
 import { GLIDE_MS, drawDiagram, type Placed, type Scene } from './diagram'
-import { stateText } from './live'
+import { isAppId, stateText } from './live'
 import {
   STATE_COLOR,
   STEP_MARK,
@@ -333,7 +333,7 @@ async function detailsView($: EngineInterface, table: Table, now: Group, status:
     <Box flexDirection="column" gap={1} overflow="hidden">
       <Box flexDirection="row" justifyContent="space-between" gap={1}>
         <Button key="back" label="← Back" onPress={() => showDetails($, null)} />
-        {status.appId !== '' && status.id !== now.ownId && (
+        {isAppId(status.appId) && status.id !== now.ownId && (
           <Button
             key="open-session"
             label="Open session"

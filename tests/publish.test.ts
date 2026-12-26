@@ -1,7 +1,8 @@
-import { expect, test } from 'claude-code/testing'
+import type { EngineInterface } from 'claude-code'
+import { expect, mock, test } from 'claude-code/testing'
 
 import { parseStatus } from '../hooks/live'
-import { liveFileName } from '../hooks/publish'
+import { liveFileName, publishAgain, startPublishing } from '../hooks/publish'
 import {
   T0,
   HOUR,
@@ -23,8 +24,10 @@ import {
   record,
   status,
   world,
+  fakeDisk,
   SUB,
   type Engine,
+  type On,
 } from './world'
 
 type World = ReturnType<typeof world>
@@ -416,6 +419,60 @@ test('a working session writes again after a minute without events; a resting on
   const rested = at.writes.length
   await at.clock.advance(10 * 60_000)
   expect(at.writes).toHaveLength(rested)
+})
+
+for (const [waitingFor, why] of [['permission prompt', 'approval'], ['input needed', 'question']] as const) {
+  test(`a session that waits for the ${why} writes again every minute, until the waiting ends`, async ($, on) => {
+    const at = world(on, { files: SUB })
+    await open($, at)
+    await state($, 'waiting', waitingFor)
+    await at.clock.advance(1_000)
+    const before = at.writes.length
+    await at.clock.advance(3 * 60_000)
+    expect(at.writes).toHaveLength(before + 3)
+    expect(at.last()).toMatchObject({ state: 'waiting', why })
+    expect(at.clock.now() - at.last().at).toBeLessThanOrEqual(60_000)
+
+    await endTurn($)
+    await at.clock.advance(1_000)
+    expect(at.last().state).toBe('idle')
+    const { length } = at.writes
+    await at.clock.advance(3 * 60_000)
+    expect(at.writes).toHaveLength(length)
+  })
+}
+
+test('a session that waits shows it again within a minute of the pane turned off and on', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await state($, 'waiting', 'permission prompt')
+  await at.clock.advance(1_000)
+  const { length } = at.writes
+  at.store.pane = false
+  await at.clock.advance(5 * 60_000 + 30_000)
+  expect(at.writes).toHaveLength(length)
+
+  const paneOnAt = at.clock.now()
+  Object.assign(at.store, { pane: true, paneOnAt })
+  await at.clock.advance(60_000)
+  expect(at.writes).toHaveLength(length + 1)
+  expect(at.last()).toMatchObject({ state: 'waiting', why: 'approval' })
+  expect(at.last().at).toBeGreaterThanOrEqual(paneOnAt)
+})
+
+test('a session whose turn is over writes no more, though an error or steps left make it wait', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await call($, 'TodoWrite', { todos: [{ content: 'Read', status: 'completed' }, { content: 'Ship', status: 'pending' }] })
+  for (const [reason, why] of [['error', 'error'], ['answer', 'steps']] as const) {
+    await startTurn($)
+    await endTurn($, reason)
+    await at.clock.advance(1_000)
+    expect(at.last()).toMatchObject({ state: 'waiting', why })
+    const { length } = at.writes
+    await at.clock.advance(3 * 60_000)
+    expect(at.writes).toHaveLength(length)
+  }
 })
 
 test('an event that changes nothing writes nothing', async ($, on) => {
@@ -858,9 +915,10 @@ test('a write that failed is tried again without any event, less and less often,
   at.isDiskBroken = false
   await at.clock.advance(60_000)
   expect(at.last()).toMatchObject({ state: 'waiting', why: 'approval' })
+  // From here on only the sign of life of a session that waits, once a minute.
   const { length } = at.tries
-  await at.clock.advance(10 * 60_000)
-  expect(at.tries).toHaveLength(length)
+  await at.clock.advance(3 * 60_000)
+  expect(at.tries).toHaveLength(length + 3)
 })
 
 test('a newer write takes the place of the one to be tried again', async ($, on) => {
@@ -874,9 +932,10 @@ test('a newer write takes the place of the one to be tried again', async ($, on)
   await state($, 'waiting', 'input needed')
   await at.clock.advance(1_000)
   expect(at.last()).toMatchObject({ state: 'waiting', why: 'question' })
+  // From here on only the sign of life of a session that waits, once a minute.
   const { length } = at.tries
   await at.clock.advance(10 * 60_000)
-  expect(at.tries).toHaveLength(length)
+  expect(at.tries).toHaveLength(length + 10)
 })
 
 test('a session that left its group no longer tries a failed write', async ($, on) => {
@@ -912,6 +971,100 @@ test('a sign of life that failed before its write is tried again as one', async 
   at.isFolderLost = false
   await at.clock.advance(5_000)
   expect(at.writes).toHaveLength(before + 1)
+})
+
+/**
+ * A `$` of the test's own, for what no hook of a test can cause: a timer that
+ * throws, and a clock that fails for a while.
+ */
+function bare(on: On, files: Record<string, string>) {
+  const clock = mock.clock(on, { now: T0 })
+  const disk = fakeDisk(clock)
+  for (const [path, text] of Object.entries(files)) disk.put(path, text)
+  const env: Record<string, string> = { CLAUDE_CONFIG_DIR: 'C:/cfg', LOCALAPPDATA: 'C:/app' }
+  const at = {
+    clock,
+    put: disk.put,
+    cwd: 'D:/code/shop',
+    isClockBroken: false,
+    isDiskBroken: false,
+    areTimersBroken: false,
+    /** Timers asked for in vain. */
+    refusals: 0,
+    last: () => parseStatus(disk.files.get(`${LIVE}/${APP}.json`)?.text ?? ''),
+  }
+  const $ = {
+    clock: {
+      now: async () => {
+        if (at.isClockBroken) throw new Error('no clock')
+        return clock.now()
+      },
+      after: (ms: number, fn: () => void) => {
+        if (at.areTimersBroken) {
+          at.refusals += 1
+          throw new Error('no timers')
+        }
+        let isOn = true
+        void clock.sleep(ms).then(() => isOn && fn())
+        return { cancel: () => void (isOn = false) }
+      },
+    },
+    env: { get: async (name: string) => env[name] },
+    store: { get: async () => undefined },
+    state: { get: async () => ({ value: undefined, version: 0 }) },
+    session: {
+      id: async () => 'conversation-1',
+      cwd: async () => at.cwd,
+      info: async () => ({ transcriptPath: `${PROJECT}/conversation-1.jsonl`, state: { status: 'idle' } }),
+    },
+    agent: { list: async () => [] },
+    fs: {
+      list: async (path: string) => disk.list(path),
+      stat: async (path: string) => disk.stat(path),
+      read: async (path: string, part?: { offset?: number; length?: number }) => disk.read(path, part),
+      write: async (path: string, text: string) => {
+        if (at.isDiskBroken) throw new Error('EBUSY')
+        disk.put(path, text)
+      },
+      remove: async (path: string) => disk.remove(path),
+    },
+  } as unknown as EngineInterface
+
+  return { $, at }
+}
+
+test('a session goes on publishing after a write that failed in an unforeseen way', async (_, on) => {
+  const { $, at } = bare(on, SUB)
+  startPublishing($, () => undefined)
+  await at.clock.advance(2_000)
+  expect(at.last()?.cwd).toBe('D:/code/shop')
+
+  Object.assign(at, { cwd: 'D:/code/web', isDiskBroken: true, areTimersBroken: true })
+  publishAgain($)
+  await at.clock.advance(2_000)
+  expect(at.refusals).toBe(1)
+
+  Object.assign(at, { isDiskBroken: false, areTimersBroken: false })
+  publishAgain($)
+  await at.clock.advance(2_000)
+  expect(at.last()?.cwd).toBe('D:/code/web')
+})
+
+test('a look for the master that fails is not the last one', async (_, on) => {
+  const { [MASTER_FILE]: _master, ...others } = SUB
+  const { $, at } = bare(on, others)
+  startPublishing($, () => undefined)
+  await at.clock.advance(2_000)
+  expect(at.last()?.title).toBe('billing-api')
+
+  // What a look finds shows in the title, which it reads as well.
+  at.put(`${RECORDS}/${APP}.json`, record(['conversation-1'], 'billing-api v2'))
+  at.isClockBroken = true
+  await at.clock.advance(30_000)
+  at.isClockBroken = false
+  expect(at.last()?.title).toBe('billing-api')
+  await at.clock.advance(31_000)
+  expect(at.last()?.title).toBe('billing-api v2')
 })
 
 test('a slow write holds up neither the calls nor a later write', async ($, on) => {

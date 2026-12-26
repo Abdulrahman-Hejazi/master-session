@@ -26,9 +26,10 @@ const flat = (text: string) =>
 
 /**
  * The answer is drawn as markdown: this makes another session's text show as it
- * was written. It goes over the text once it is cut, so that no escape is split.
+ * was written, an entity such as `&lt;` included. It goes over the text once it
+ * is cut, so that no escape is split.
  */
-const escaped = (text: string) => text.replace(/[\\`*_~[\]<]/g, '\\$&')
+const escaped = (text: string) => text.replace(/[\\`*_~[\]<]|&(?=#?\w+;)/g, '\\$&')
 
 const shown = (text: string, max: number) => escaped(shorten(flat(text), max))
 
