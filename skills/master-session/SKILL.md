@@ -169,7 +169,7 @@ meant, or the ask itself is unclear.
 The plugin opens a pane for the user in the master and in every sub-session it started. In the
 desktop app it is a live diagram of the group: each session's state (working, waiting for the user
 and why, idle), its steps done and the messages between sessions. A click on a session shows its
-task list, files, subagents and context use. Elsewhere the pane is a list.
+task list, files, subagents and context use.
 The user can check the group from anywhere with `/subs` (or `/sub-sessions`), a short text summary
 that also works from the mobile app (it shows no panes), or `/subs <name>` for one session.
 `/subs off` turns the pane off in every session, `/subs on` turns it back on.
@@ -178,5 +178,5 @@ that also works from the mobile app (it shows no panes), or `/subs <name>` for o
   for one (section 5).
 - The pane is for the user, not evidence that work is done: section 6 still applies.
 - The sessions this master started appear. An existing session you route to normally doesn't.
-  Archived sessions, and sub-sessions quiet for more than 24 hours, drop off, and at most 12
-  show around the master, the most recently active.
+  Archived sessions, and sub-sessions quiet for more than 24 hours, drop off; at most 12 show
+  around the master.

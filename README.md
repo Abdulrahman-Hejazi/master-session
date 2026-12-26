@@ -156,7 +156,8 @@ pane shows the current one (a cleared master also stays registered).
 - Sub-sessions quiet for more than 24 hours drop off. The session you are in and its master stay.
 - At most 12 sessions show around the middle, the most recently active ones.
 - A session still running an older version of the plugin shows too, from its transcript, which is
-  read every 30 seconds. Its subagents and context are missing.
+  read every 30 seconds. Its subagents and context are missing, and so is whether it needs your OK,
+  has a question or stopped on an error.
 
 **Motion.** The button at the top turns the pulse off and on, for every session. The dots stay.
 When your system asks for less motion, that wins: no pulse and no dots, the line lights up instead,
@@ -165,16 +166,18 @@ and the button says `Motion: off (system setting)`.
 **Outside the desktop app**, in a terminal or VS Code, the pane is a list of the group's other
 sessions: each with its state (**Working**, **Waiting · 5m** once its turn ended, **Done** if that
 left every step done, **Quiet · 2h**), its queued messages, task list, earlier steps, folders and
-latest file, then the subagents of the session it is open in. It is read again every 30 seconds.
-The mobile app shows no panes: use `/subs` there.
+latest file, then the subagents of the session it is open in. A session with no task list shows the
+first line of its latest reply. The list is read from the transcripts, again every 30 seconds, so
+it can't tell that a session needs your OK, has a question or stopped on an error. The mobile app
+shows no panes: use `/subs` there.
 
 In a session outside any group the pane doesn't open by itself. `/subs` opens it as a list of the
 sessions active in the last 30 minutes, in the desktop app too.
 
-**Cost.** A hidden or closed pane reads nothing. Each session writes a small status file, and twice
-a second a diagram on show checks those files, reads only the ones that changed, and draws again
-only when something in it changed. The pulse runs for as long as a session works, so Motion off is
-the lighter setting. What a session reads and writes with no pane in view is listed
+**Cost.** A hidden or closed pane reads nothing. Each session in a group writes a small status file.
+Twice a second a diagram on show checks those files, reads only the ones that changed, and draws
+again only when something in it changed. The pulse runs for as long as a session works, so Motion
+off is the lighter setting. What a session reads and writes with no pane in view is listed
 [below](#what-it-reads-writes-and-changes).
 
 **Turning it off.** `/subs off` closes the pane and keeps it from opening, in every session, until
@@ -203,20 +206,21 @@ to the model's context. (Claude Code's own `/status` can't carry it: the desktop
   Idle: web-app, infra, mobile-app
   ```
 
-  In a sub-session, its master comes first, marked ★, and isn't counted.
+  In a sub-session, its master comes first, marked ★, and isn't counted. In a sub-session that
+  started sessions of its own, it is counted.
 - `/subs <name>`: one session's details. Part of the name is enough; if several sessions match, it
   lists them. It opens no pane.
 
   ```
   ▸ billing-api: working · 1 queued
-  Folder: D:/work/billing-api
+  Folder: C:/projects/billing-api
 
   Tasks: 2 of 4 done
   ✓ Read the spec
   ✓ Add the field
   ▸ Fix the rounding
   ○ Run the tests
-  Done earlier: Set up the branch, b, c, d, e and 1 more
+  Done earlier: Set up the branch, Find the cause, Write a failing test, List the callers, Update the notes and 1 more
 
   Files: in src/invoices, test
   • edit src/invoices/total.ts
@@ -229,12 +233,15 @@ to the model's context. (Claude Code's own `/status` can't carry it: the desktop
   ```
 - `/subs off`: turns the pane off in every session. Panes open in other sessions close within
   seconds, or when they are next shown. No session writes a status file while it is off, and
-  `/subs` reads the transcripts instead. It answers:
+  `/subs` reads the transcripts instead. It then can't tell that a session needs your OK, has a
+  question or stopped on an error: such a session shows as working or idle. Subagents and context
+  are missing too. It answers:
 
   ```
   The pane is off in every session. Turn it back on with /subs on.
   ```
-- `/subs on`: turns it back on, and opens it in this session. It answers:
+- `/subs on`: turns it back on, and opens it in this session. Panes it closed in other sessions
+  don't come back by themselves: `/subs` there opens them again. It answers:
 
   ```
   The pane is on.
@@ -244,19 +251,23 @@ to the model's context. (Claude Code's own `/status` can't carry it: the desktop
 
 ## What it reads, writes and changes
 
-Everything stays on your computer. The plugin sends nothing over the network, runs no programs,
-and calls no model. It calls one tool, the desktop app's own `open_session_in`, and only when you
-press **Open session**: it passes the session's id and whether to show it in the main pane or
-beside this one. To the app that is the same as you opening the session, so a turn that was cut off
-there may resume.
+The plugin itself sends nothing over the network, runs no programs, and calls no model. What it
+writes stays on your computer. When you use `/subs` from the mobile app, Claude Code's Remote
+Control carries the answer to your phone: session names, steps, folders and file paths.
+
+It calls one tool, the desktop app's own `open_session_in`, and only when you press **Open
+session**: it passes the session's id and whether to show it in the main pane or beside this one.
+To the app that is the same as you opening the session, so a turn that was cut off there may
+resume.
 
 **Reads** (read-only):
 
 - your Claude Code session transcripts in `~/.claude/projects` (or `CLAUDE_CONFIG_DIR`): of those
-  that changed in the last 24 hours, the newest few megabytes for titles, task lists, files touched
-  and queued messages, and for this session and those that could be its master the whole file, a
-  few megabytes at a time, for which group it belongs to. Of older ones, the start, for who started
-  a session, and more only for this session or its master
+  that changed in the last 24 hours, the newest few megabytes for titles, folders, task lists, files
+  touched, queued messages and the latest reply (the list shows its first line when a session has
+  no task list; `/subs` and the status files never have it), and for this session and those that
+  could be its master the whole file, a few megabytes at a time, for which group it belongs to. Of
+  older ones, the start, for who started a session, and more only for this session or its master
 - the desktop app's session records and its archive list, in
   `%LOCALAPPDATA%\Claude-Data\…\claude-code-sessions` on Windows or
   `~/Library/Application Support/Claude` on macOS, to group a session's conversations, name them
@@ -265,8 +276,11 @@ there may resume.
 - the registry file, `~/.claude/master-sessions.txt`
 - what happens in the session it runs in, as Claude Code reports it: turns starting and ending,
   waiting for you, how full the context is, its subagents, the files and task lists that tool calls
-  name, and messages to and from other sessions. A message's text is looked at only for who sent it
-  and how many messages it holds, and is not kept
+  name, and messages to and from other sessions. The text of prompts and messages is looked at, as
+  they come in, only for whether another session sent it, which one, and how many messages it
+  holds. That text is not kept
+- for the guard: each shell command, to see whether it is the register command, and in a registered
+  master every tool call, to check it against the guard's rules. These checks keep nothing
 - environment variables that locate those folders (`CLAUDE_CONFIG_DIR`, `USERPROFILE`, `HOME`,
   `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`)
 - in a master only: whether a path the Grep tool is about to search is a file or a folder
@@ -277,6 +291,8 @@ there may resume.
   ones; the transcripts and the app's records every 30 seconds
 - while the list is shown: the transcripts and the app's records every 30 seconds
 - each time you run `/subs`, except `/subs off`
+- the plugin's settings: at most every 5 seconds while a pane is shown, and before each status file
+  is written; the status folder also when a session starts, for the clean-up described below
 - in every session, to find out whether it is in a group: the transcripts and the app's records
   when it starts, in its first turns, after a `/clear` or a resume, and when it registers or starts
   another session. A sub-session whose master isn't found yet looks again every 30 seconds,
