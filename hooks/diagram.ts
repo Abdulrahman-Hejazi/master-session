@@ -20,6 +20,8 @@ export type Scene = {
   /** `still` keeps the dots; `reduced` is the system's wish for less motion. */
   motion: 'pulse' | 'still' | 'reduced'
   width: number
+  /** How many pixels one of the drawing's own units takes, 1 when absent. */
+  zoom?: number
   /** The clock, in ms: a new source starts animations over, so each is told how far it was. */
   now: number
 }
@@ -100,6 +102,31 @@ export function place(ids: string[], width: number): Layout {
   })
 
   return { width, height: lowest - highest, center: down(center), nodes: around.map(down) }
+}
+
+/** The narrowest drawing: its labels still fit. */
+const NARROWEST = 320
+/**
+ * A cell of the pane in pixels. Hooks cannot learn it, so both are on the small
+ * side: a drawing that is too wide would be made smaller than its buttons.
+ */
+const COLUMN = 7
+const ROW_HEIGHT = 16
+/** The pane's rows above and below the drawing. */
+const ROWS_AROUND = 6
+/** Below this a low pane scrolls instead: small texts are harder to live with. */
+const READABLE = 1.25
+const LARGEST = 2
+
+/** The size a drawing of `count` sessions has in a pane: its width in its own units, and its zoom. */
+export function sizeIn(pane: { count: number; columns: number; rows: number }): { width: number; zoom: number } {
+  const room = pane.columns * COLUMN
+  const ids = Array.from({ length: pane.count }, (_, index) => `${index}`)
+  const { height } = place(ids, NARROWEST)
+  const byHeight = Math.max(READABLE, ((pane.rows - ROWS_AROUND) * ROW_HEIGHT) / height)
+  const zoom = Math.max(1, Math.min(LARGEST, room / NARROWEST, byHeight))
+
+  return { width: Math.max(NARROWEST, Math.floor(room / zoom)), zoom }
 }
 
 const letters = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
@@ -307,6 +334,7 @@ export function drawDiagram(scene: Scene): { source: string; alt: string; layout
     nodes: placed.nodes.map(node => ({ ...node, id: idOf.get(node.id) ?? node.id })),
   }
   const { width, height } = layout
+  const { zoom = 1 } = scene
 
   const { lines, dots } = traffic(scene, layout)
   const nodes = [center ? nodeOf(scene, center, layout.center) : noMaster(layout.center)]
@@ -316,7 +344,7 @@ export function drawDiagram(scene: Scene): { source: string; alt: string; layout
   }
 
   const source = [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${Math.round(width * zoom)}" height="${Math.round(height * zoom)}">`,
     `<style>${styleOf(scene.motion)}</style>`,
     ...lines,
     ...nodes.map(node => node.drawn),

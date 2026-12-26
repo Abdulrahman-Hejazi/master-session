@@ -188,15 +188,26 @@ test('each node has a button over it, named, that reaches its right and bottom e
   await ui.unmount()
 })
 
-test('the drawing has its known width, and its height follows', async ($, on) => {
+test('the drawing grows with the pane, and the buttons with it', async ($, on) => {
   const at = masterWorld(on)
   const ui = await shown($, at)
-  for (const [bodyColumns, width] of [[60, 420], [40, 320]] as const) {
-    await ui.redraw({ ...PANE.props, bodyColumns })
+  const seen = async (bodyColumns: number, bodyRows: number) => {
+    await ui.redraw({ ...PANE.props, bodyColumns, scroll: { offset: 0, bodyRows } })
     const { source, ...size } = (await ui.find({ type: 'Svg' }))?.props as { source: string; width?: number; height?: number }
-    expect(source).toContain(`viewBox="0 0 ${width} `)
-    expect([size.width, size.height]).toEqual([width, undefined])
+    expect(size.height).toBe(undefined)
+    expect(source).toContain(` width="${size.width}" `)
+    const boxOf = async (key: string) => {
+      const { width, height } = ((await ui.find({ key }))?.children[0] as FoundElement).props
+      return [width, height]
+    }
+
+    return { width: size.width, node: await boxOf('node:auth-service'), master: await boxOf('node:conversation-1') }
   }
+  expect(await seen(40, 40)).toEqual({ width: 320, node: [5, 2], master: [8, 3] })
+  const wide = await seen(78, 46)
+  expect(wide.width).toBeGreaterThan(540)
+  expect(wide.node).toEqual([8, 3])
+  expect(wide.master).toEqual([12, 5])
   await ui.unmount()
 })
 

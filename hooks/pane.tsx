@@ -5,7 +5,7 @@ import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, On } from 'claude-code'
 
 import type { Group, LiveState, LiveStatus, WorkView } from '../types'
-import { GLIDE_MS, drawDiagram, type Placed, type Scene } from './diagram'
+import { GLIDE_MS, drawDiagram, sizeIn, type Placed, type Scene } from './diagram'
 import { isAppId, stateText } from './live'
 import {
   STATE_COLOR,
@@ -48,12 +48,6 @@ const OPEN_TOOL = 'mcp__ccd_window__open_session_in'
 const ANSWER_MS = 30_000
 /** The app draws a dot a little after it set off. */
 const DOT_MARGIN_MS = 250
-
-/** The drawing's width in pixels, chosen by the pane's columns: hooks cannot learn its pixels. */
-const NARROW = 320
-const WIDE = 420
-/** From this many columns on, the wide drawing fits. */
-const WIDE_COLUMNS = 60
 
 /** From here on the context bar warns, in percent. */
 const NEARLY_FULL = 80
@@ -232,16 +226,18 @@ const nameOf = (status: LiveStatus) => status.title || 'Untitled'
 
 const LIVE_COLOR = { working: 'success', waiting: 'warning', idle: 'subtle' } as const
 
-async function groupView($: EngineInterface, table: Table, now: Group, columns: number) {
+async function groupView($: EngineInterface, table: Table, now: Group, pane: { columns: number; rows: number }) {
   const { Box, Text, Button, Svg, Client } = table
   const { isOn, isReduced } = await read($, motion)
+  const { width, zoom } = sizeIn({ count: now.others.length, ...pane })
   const { source, alt, layout } = drawingOf({
     center: now.center,
     others: now.others,
     ownId: now.ownId ?? '',
     dots: now.dots,
     motion: isReduced ? 'reduced' : isOn ? 'pulse' : 'still',
-    width: columns >= WIDE_COLUMNS ? WIDE : NARROW,
+    width,
+    zoom,
     now: await $.clock.now(),
   })
   const percent = (reach: number, whole: number) => `${Math.min(100, Math.round((reach / whole) * 100))}%`
@@ -272,8 +268,8 @@ async function groupView($: EngineInterface, table: Table, now: Group, columns: 
           onPress={() => showDetails($, keyOf(status))}
         >
           <Box
-            width={id === layout.center.id ? 8 : 5}
-            height={id === layout.center.id ? 3 : 2}
+            width={Math.ceil((id === layout.center.id ? 8 : 5) * zoom)}
+            height={Math.ceil((id === layout.center.id ? 3 : 2) * zoom)}
             justifyContent="center"
             alignItems="center"
           >
@@ -302,7 +298,7 @@ async function groupView($: EngineInterface, table: Table, now: Group, columns: 
       {/* The drawing is all that is in it: the spots are measured against it. No
           height, so a drawing the app makes narrower keeps its shape. */}
       <Box mono flexDirection="column" alignSelf="center">
-        <Svg source={source} alt={alt} width={layout.width} isInteractive />
+        <Svg source={source} alt={alt} width={Math.round(layout.width * zoom)} isInteractive />
         {nodes.map(spot)}
       </Box>
       <Text dimColor wrap="wrap">Click a session to see its details.</Text>
@@ -433,9 +429,11 @@ export function hookPane(on: On): void {
       if (now === null || now.me.role === 'none') return <Text dimColor>Reading the group…</Text>
       const status = sessionAt(now, await read($, opened))
 
-      const columns = e.props.bodyColumns
+      const { bodyColumns: columns, scroll } = e.props
 
-      return status ? detailsView($, desktop, now, status, columns) : groupView($, desktop, now, columns)
+      return status
+        ? detailsView($, desktop, now, status, columns)
+        : groupView($, desktop, now, { columns, rows: scroll.bodyRows })
     }
 
     const table = $.ui.resolve(e)

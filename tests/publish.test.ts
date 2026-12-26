@@ -901,7 +901,9 @@ test('a write that failed is tried again without any event, less and less often,
   await at.clock.advance(1_000)
   at.isDiskBroken = true
   at.tries.length = 0
-  await state($, 'waiting', 'permission prompt')
+  // A turn that is over gives no sign of life of its own: every try is a retry.
+  await endTurn($, 'error')
+  await state($, 'idle')
   await at.clock.advance(10 * 60_000)
   expect(at.last().state).toBe('working')
 
@@ -914,11 +916,10 @@ test('a write that failed is tried again without any event, less and less often,
 
   at.isDiskBroken = false
   await at.clock.advance(60_000)
-  expect(at.last()).toMatchObject({ state: 'waiting', why: 'approval' })
-  // From here on only the sign of life of a session that waits, once a minute.
+  expect(at.last()).toMatchObject({ state: 'waiting', why: 'error' })
   const { length } = at.tries
   await at.clock.advance(3 * 60_000)
-  expect(at.tries).toHaveLength(length + 3)
+  expect(at.tries).toHaveLength(length)
 })
 
 test('a newer write takes the place of the one to be tried again', async ($, on) => {

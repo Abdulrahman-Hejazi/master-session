@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { drawDiagram, place, shorten } from '../hooks/diagram'
+import { drawDiagram, place, sizeIn, shorten } from '../hooks/diagram'
 import type { Placed, Scene } from '../hooks/diagram'
 import type { LiveStatus, PlanStep } from '../types'
 
@@ -149,6 +149,41 @@ test('the source and the layout have one size', () => {
   expect(source).toContain(`viewBox="0 0 ${width} ${height}" width="${width}" height="${height}"`)
   expect(layout.center.id).toBe('boss')
   expect(layout.nodes.map(node => node.id)).toEqual(['api', 'infra', 'web'])
+})
+
+test('a bigger drawing keeps its layout and its corner to corner size', () => {
+  const plain = drawDiagram(scene())
+  const { source, layout } = drawDiagram({ ...scene(), zoom: 1.5 })
+  const { width, height } = layout
+  expect(layout).toEqual(plain.layout)
+  expect(source).toContain(
+    `viewBox="0 0 ${width} ${height}" width="${Math.round(width * 1.5)}" height="${Math.round(height * 1.5)}"`,
+  )
+})
+
+test('the drawing fills the pane it is in, as far as its height lets it', () => {
+  // The pane of the first real try: it used 420 of its 546 pixels.
+  const real = sizeIn({ count: 6, columns: 78, rows: 46 })
+  expect(real.zoom).toBeGreaterThan(1.4)
+  expect(real.width * real.zoom).toBeGreaterThan(540)
+
+  for (const count of [0, 1, 6, 8, 9, 12])
+    for (const columns of [20, 46, 60, 78, 100, 200])
+      for (const rows of [10, 30, 46, 80]) {
+        const { width, zoom } = sizeIn({ count, columns, rows })
+        expect(Number.isInteger(width)).toBe(true)
+        expect(width).toBeGreaterThanOrEqual(320)
+        expect(zoom).toBeGreaterThanOrEqual(1)
+        expect(zoom).toBeLessThanOrEqual(2)
+        // Never wider than the pane, unless the pane is narrower than the smallest drawing.
+        expect(width * zoom).toBeLessThanOrEqual(Math.max(320, columns * 7) + 1)
+      }
+})
+
+test('a low pane scrolls before its texts get small, and a narrow one goes first', () => {
+  expect(sizeIn({ count: 12, columns: 78, rows: 20 }).zoom).toBe(1.25)
+  expect(sizeIn({ count: 6, columns: 78, rows: 30 }).zoom).toBeLessThan(sizeIn({ count: 6, columns: 78, rows: 46 }).zoom)
+  expect(sizeIn({ count: 6, columns: 40, rows: 80 })).toEqual({ width: 320, zoom: 1 })
 })
 
 test('each state has its class and its words', () => {

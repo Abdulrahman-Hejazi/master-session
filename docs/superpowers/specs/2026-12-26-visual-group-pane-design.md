@@ -57,6 +57,8 @@ seconds, with every task list always expanded.
 - **Only unarchived sessions show, the master included.** Archiving one removes its node, its lines and its
   details view; unarchiving brings it back. As today, it shows up to 12 sessions and drops sub-sessions
   quiet for over 24 hours. It must stay readable with 12 nodes in a pane 320 pixels wide.
+- The drawing, its texts and its buttons grow with the pane, up to twice their size, as far as its
+  width and height let them. In a low pane it scrolls before its texts get small.
 - In a sub-session the same diagram shows, with "this session" marked.
 - **Who is in the middle:** in a master, itself. In a sub-session, its master; if several match, the one
   active most recently. A sub-session that started sessions of its own is in the middle of its own
@@ -148,8 +150,9 @@ live view.
 - Writes are grouped: at most one a second per session, and state changes go first.
 - A visible pane checks the files' size and time twice a second, and reads only the ones that changed.
 - A reader can meet a half-written file. It keeps the last good version and tries again.
-- A session that crashed must not stay "working". A working session refreshes its file at least once a
-  minute; one that is silent for 3 minutes shows as idle.
+- A session that crashed must not stay "working". A session that works, needs an OK or has a question
+  refreshes its file once a minute. Silent for 3 minutes, a working one shows as idle; a waiting one
+  after 10.
 - Role and group are worked out when a session's first prompt arrives (a sub-session's group is named
   there), and again on a `/clear`, a registration or starting a sub-session. A sub-session whose master
   isn't found yet checks again every 30 seconds until it is.
