@@ -15,6 +15,9 @@ import { readSettings } from './settings'
 const WRITE_GAP_MS = 1_000
 /** A working session writes this often without any change, so readers know it is alive. */
 const REFRESH_MS = 60_000
+/** A write that failed is tried again after this long, then after twice as long each time, up to the longest. */
+const RETRY_MS = 2_000
+const RETRY_MAX_MS = 60_000
 /** How often a sub-session looks for a master it has not found yet. */
 const MASTER_RETRY_MS = 30_000
 /** A message leaves the record this long after it was sent or taken in. */
@@ -24,6 +27,8 @@ const FILE_KEEP_MS = 24 * 60 * 60_000
 
 const SEND_TOOL = 'mcp__ccd_session_mgmt__send_message'
 const START_TOOL = 'mcp__ccd_session__start_session'
+
+type SessionStartSource = 'startup' | 'resume' | 'clear' | 'compact' | 'fork'
 
 type Conversation = {
   id: string
@@ -50,14 +55,11 @@ const newConversation = (id: string): Conversation => ({
 })
 
 let talk = newConversation('')
-let me: Awaited<ReturnType<typeof findMe>> = {
-  role: 'none',
-  groups: [],
-  startedTitles: [],
-  title: '',
-  appId: '',
-  hasMaster: false,
-}
+type Self = Awaited<ReturnType<typeof findMe>>
+const nobody: Self = { role: 'none', groups: [], startedTitles: [], title: '', appId: '', hasMaster: false }
+let me = nobody
+/** What the session was, while a turn runs in a conversation that no event has announced yet. */
+let left: { talk: Conversation; me: Self } | null = null
 /** Null until the engine says. */
 let doing: SessionState | null = null
 let messages: LiveMessage[] = []
@@ -77,25 +79,39 @@ function note($: EngineInterface, work: (now: number) => void | Promise<void>) {
   notes = notes.then(async () => work(await at)).catch(() => undefined)
 }
 
-/** Turns to the conversation the session runs now: a /clear starts another under the same app session. */
-async function followConversation($: EngineInterface): Promise<boolean> {
+/**
+ * Turns to the conversation the session runs now; true when what it is changed.
+ * Only a /clear goes on as the same session: after a resume or a fork, the
+ * check alone says who it is. A turn can begin before `source` is known.
+ */
+async function followConversation($: EngineInterface, source?: SessionStartSource): Promise<boolean> {
   const id = await $.session.id()
-  if (id === talk.id) return false
-  const before = talk
-  talk = newConversation(id)
-  const said = await ownTranscript($).catch(() => null)
-  if (said) {
-    talk.plan = said.plan
-    talk.isPlanSettled = said.isTurnEnded
-    talk.finished = said.finished
-    talk.files = said.files
-    talk.endReason = said.isTurnEnded ? 'answer' : undefined
-  }
-  if (me.appId !== '') {
-    talk.finished = addFinished(addFinished(before.finished, retired(before.plan, [], before.isPlanSettled)), talk.finished)
-  }
+  let before = left
+  if (id !== talk.id) {
+    if (talk.id !== '') before = { talk, me }
+    if (source !== 'clear') leave($)
+    talk = newConversation(id)
+    const said = await ownTranscript($).catch(() => null)
+    if (said) {
+      talk.plan = said.plan
+      talk.isPlanSettled = said.isTurnEnded
+      talk.finished = said.finished
+      talk.files = said.files
+      talk.endReason = said.isTurnEnded ? 'answer' : undefined
+    }
+  } else if (left === null || source === undefined) return false
+  left = source === undefined ? before : null
+  if (source === 'clear' && before !== null) goOnAs(before)
 
   return true
+}
+
+/** After a /clear: the same session, which finished what it finished before. */
+function goOnAs(before: { talk: Conversation; me: Self }) {
+  if (me.appId === '') me = before.me
+  if (before.me.appId === '') return
+  const { finished, plan, isPlanSettled } = before.talk
+  talk.finished = addFinished(addFinished(finished, retired(plan, [], isPlanSettled)), talk.finished)
 }
 
 const isQueued = (one: LiveMessage) => one.direction === 'received' && one.takenAt === undefined
@@ -169,17 +185,20 @@ function checkRole($: EngineInterface, isSure = false) {
 }
 
 async function findRole($: EngineInterface, isSure: boolean) {
+  const asked = talk
   masterRetry?.cancel()
   masterRetry = undefined
   try {
     const found = await findMe($, await $.clock.now())
+    // Another conversation began meanwhile, and with it another check.
+    if (asked !== talk) return
     // The app does not list this conversation yet, though it knew the one before.
     const isEarly = found.appId === '' && me.appId !== ''
     if (!isSure && (found.role === 'none' || found.appId === '')) recheckAt = 'call'
-    else if (isEarly) recheckAt = 'turn-end'
+    else if (isEarly || (found.appId === '' && left !== null)) recheckAt = 'turn-end'
     if (found.role === 'none' && me.role !== 'none') {
       if (isEarly || !isSure) return
-      forget($)
+      leave($)
     }
     me = { ...found, appId: found.appId || me.appId, title: found.title || me.title }
     changed($)
@@ -209,6 +228,8 @@ let lastWriteAt = -Infinity
 let written = { path: '', text: '' }
 let isRefreshDue = false
 let refresh: { cancel: () => void } | undefined
+let failures = 0
+let retry: { cancel: () => void } | undefined
 
 /** Asks for a write: at once, or a second after the last one. */
 function changed($: EngineInterface) {
@@ -216,7 +237,7 @@ function changed($: EngineInterface) {
   isWriteDue = true
   const run = () => {
     isWriteDue = false
-    writes = writes.then(() => write($)).catch(() => undefined)
+    writes = writes.then(() => tryWrite($))
   }
   $.clock
     .now()
@@ -266,11 +287,31 @@ async function statusNow($: EngineInterface, now: number): Promise<LiveStatus> {
   }
 }
 
-async function write($: EngineInterface) {
+/** Writes, and on failure asks again later: no event may come to do it, as in a session that waits for the person. */
+async function tryWrite($: EngineInterface) {
+  retry?.cancel()
+  retry = undefined
   const isRefresh = isRefreshDue
   isRefreshDue = false
+  try {
+    await write($, isRefresh)
+    failures = 0
+  } catch {
+    if (me.role === 'none') return
+    isRefreshDue ||= isRefresh
+    retry = $.clock.after(Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** failures), () => {
+      retry = undefined
+      changed($)
+    })
+    failures += 1
+  }
+}
+
+async function write($: EngineInterface, isRefresh: boolean) {
   if (me.role === 'none' || talk.id === '') return
   const status = await statusNow($, await $.clock.now())
+  // It left its group while this was being read.
+  if (status.role === 'none') return
   if (status.state !== 'working') {
     refresh?.cancel()
     refresh = undefined
@@ -280,7 +321,7 @@ async function write($: EngineInterface) {
   const text = JSON.stringify({ ...status, at: 0 })
   if (!isRefresh && path === written.path && text === written.text) return
   const before = written.path
-  // Until it lands, nothing is known to be on disk: the next change writes again.
+  // Until it lands, nothing is known to be on disk: the next try writes again.
   written = { path: before, text: '' }
   if (status.state === 'working') keepFresh($)
   await $.fs.write(path, JSON.stringify(status))
@@ -289,11 +330,20 @@ async function write($: EngineInterface) {
   if (before !== '' && before !== path) await $.fs.remove(before).catch(() => undefined)
 }
 
-/** The session left its group: its file goes, after any write under way. */
-function forget($: EngineInterface) {
+/** The session leaves its group, if it is in one: its file goes, after any write under way. */
+function leave($: EngineInterface) {
+  if (me.role === 'none') {
+    me = nobody
+    return
+  }
   const name = liveFileName({ appId: me.appId, id: talk.id })
+  me = nobody
   refresh?.cancel()
   refresh = undefined
+  retry?.cancel()
+  retry = undefined
+  isRefreshDue = false
+  failures = 0
   writes = writes
     .then(async () => {
       // Before this load's first write, the file is the one an earlier load left.
@@ -354,8 +404,9 @@ export function hookPublisher(on: Parameters<Register>[0]): void {
   // After a /clear or a resume no session.start comes, but this does.
   on('classic.SessionStart', ($, e, next) =>
     passing(next(e), () => {
+      const { source } = e
       note($, async () => {
-        if (!(await followConversation($))) return
+        if (!(await followConversation($, source))) return
         checkRole($)
         changed($)
       })

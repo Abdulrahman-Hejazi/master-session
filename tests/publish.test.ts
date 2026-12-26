@@ -73,7 +73,11 @@ function world(on: On, options: { pane?: boolean; files?: Record<string, string>
     session: { id: 'conversation-1', state: { status: 'idle' } as { status: 'busy' | 'waiting' | 'idle' } },
     /** What was written to the live folder, oldest first. */
     writes: [] as { path: string; text: string; at: number }[],
+    /** When a write to the live folder was asked for, landed or not. */
+    tries: [] as number[],
     isDiskBroken: false,
+    isFolderLost: false,
+    listTakesMs: 0,
     writeTakesMs: 0,
     isDelivered: true,
     agents: [] as unknown[],
@@ -83,14 +87,18 @@ function world(on: On, options: { pane?: boolean; files?: Record<string, string>
   for (const [path, text] of Object.entries(options.files ?? {})) put(path, text)
 
   on('session.id', () => ({ value: at.session.id }))
-  on('session.cwd', () => ({ value: 'D:/code/shop' }))
+  on('session.cwd', () => {
+    if (at.isFolderLost) throw new Error('ENOENT')
+    return { value: 'D:/code/shop' }
+  })
   on('session.info', () => ({
     value: { transcriptPath: `${PROJECT}/${at.session.id}.jsonl`, state: at.session.state },
   }))
   on('agent.list', () => ({ value: at.agents as never }))
   on('command.register', () => ({ value: undefined }) as never)
   on('ui.open', () => ({ value: undefined }) as never)
-  on('fs.list', (_, e) => {
+  on('fs.list', async (_, e) => {
+    if (at.listTakesMs > 0) await clock.sleep(at.listTakesMs)
     const names = new Map<string, { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }>()
     for (const [path, file] of disk) {
       if (!path.startsWith(`${slashes(e.path)}/`)) continue
@@ -120,6 +128,7 @@ function world(on: On, options: { pane?: boolean; files?: Record<string, string>
   on('fs.write', async (_, e) => {
     const path = slashes(e.path)
     if (path.startsWith(LIVE)) {
+      at.tries.push(clock.now())
       if (at.writeTakesMs > 0) await clock.sleep(at.writeTakesMs)
       if (at.isDiskBroken) throw new Error('EBUSY')
       at.writes.push({ path, text: e.text, at: clock.now() })
@@ -168,6 +177,7 @@ const endTurn = async ($: Engine, reason: 'answer' | 'aborted' | 'error' = 'answ
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: reason === 'aborted', turnId: 't1', reason })
   await state($, 'idle')
 }
+const liveFiles = (at: World) => [...at.disk.keys()].filter(path => path.startsWith(LIVE))
 const call = ($: Engine, tool: string, args: Record<string, unknown> = {}) =>
   $.tool.call({ tool, ...args } as Parameters<typeof $.tool.call>[0])
 const receive = ($: Engine, text: string) => $.session.receive({ origin: { kind: 'peer' }, text })
@@ -530,6 +540,99 @@ test('after a /clear the session stays in its group under its new conversation',
   expect([...at.disk.keys()].filter(path => path.startsWith(LIVE))).toEqual([`${LIVE}/${APP}.json`])
 })
 
+/** A sub-session with a finished step, its file written. */
+async function openWithStep($: Engine, at: World) {
+  await open($, at)
+  await call($, 'TodoWrite', { todos: [{ content: 'Fix the rounding', status: 'completed' }] })
+  await endTurn($)
+  await at.clock.advance(1_000)
+  expect(liveFiles(at)).toEqual([`${LIVE}/${APP}.json`])
+}
+
+test('resuming a conversation of no group leaves the group, and its file goes', async ($, on) => {
+  const at = world(on, { files: { ...SUB, [`${PROJECT}/conversation-9.jsonl`]: prompt('Something else') } })
+  await openWithStep($, at)
+
+  at.session.id = 'conversation-9'
+  await $.classic.SessionStart({ source: 'resume' })
+  await at.clock.advance(1_000)
+  expect(liveFiles(at)).toEqual([])
+  const { length } = at.writes
+  for (let turn = 0; turn < 3; turn += 1) {
+    await startTurn($)
+    await call($, 'Read', { file_path: 'D:/code/shop/a.ts' })
+    await at.clock.advance(2_000)
+    await endTurn($)
+    await at.clock.advance(2_000)
+  }
+  expect(at.writes).toHaveLength(length)
+  expect(liveFiles(at)).toEqual([])
+})
+
+for (const source of ['resume', 'fork'] as const) {
+  test(`a conversation reached by a ${source} publishes as itself, with nothing of the one before`, async ($, on) => {
+    const at = world(on, { files: { ...SUB, [`${PROJECT}/conversation-9.jsonl`]: BRIEF } })
+    await openWithStep($, at)
+
+    at.session.id = 'conversation-9'
+    await $.classic.SessionStart({ source })
+    await at.clock.advance(1_000)
+    expect(at.last()).toMatchObject({ id: 'conversation-9', appId: '', role: 'sub', groups: [GROUP], finished: [] })
+    expect(at.last().title).not.toBe('billing-api')
+    expect(liveFiles(at)).toEqual([`${LIVE}/conversation-9.json`])
+  })
+}
+
+test('a turn that begins before its resume is announced takes nothing over either', async ($, on) => {
+  const at = world(on, { files: { ...SUB, [`${PROJECT}/conversation-9.jsonl`]: prompt('Something else') } })
+  await openWithStep($, at)
+
+  at.session.id = 'conversation-9'
+  await startTurn($)
+  await at.clock.advance(1_000)
+  await $.classic.SessionStart({ source: 'resume' })
+  await call($, 'Read', { file_path: 'D:/code/shop/a.ts' })
+  await endTurn($)
+  await at.clock.advance(5_000)
+  expect(liveFiles(at)).toEqual([])
+})
+
+test('a turn that begins before its /clear is announced stays in the group once it is', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await openWithStep($, at)
+
+  at.session.id = 'conversation-2'
+  await startTurn($)
+  await at.clock.advance(1_000)
+  await $.classic.SessionStart({ source: 'clear' })
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({
+    id: 'conversation-2',
+    appId: APP,
+    role: 'sub',
+    state: 'working',
+    finished: ['Fix the rounding'],
+  })
+  expect(liveFiles(at)).toEqual([`${LIVE}/${APP}.json`])
+})
+
+test('a role check under way when another conversation is resumed does not bring the old role back', async ($, on) => {
+  const at = world(on, { files: { ...SUB, [`${PROJECT}/conversation-9.jsonl`]: prompt('Something else') } })
+  await openWithStep($, at)
+
+  at.listTakesMs = 100
+  await call($, 'mcp__ccd_session__start_session', { title: 'x', prompt: 'Go' })
+  await at.clock.advance(50)
+  at.session.id = 'conversation-9'
+  await $.classic.SessionStart({ source: 'resume' })
+  await at.clock.advance(5_000)
+  expect(liveFiles(at)).toEqual([])
+  await startTurn($)
+  await endTurn($)
+  await at.clock.advance(5_000)
+  expect(liveFiles(at)).toEqual([])
+})
+
 test('in a terminal a registered master that clears leaves its group, and no file behind', async ($, on) => {
   const at = world(on, {
     files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate'), [REGISTRY]: 'conversation-1\t2026-12-05\n' },
@@ -696,6 +799,82 @@ test('a failing write never fails the call it came from, and the next change tri
   await state($, 'busy')
   await at.clock.advance(1_000)
   expect(at.last().files).toMatchObject([{ path: 'a.ts' }])
+})
+
+test('a write that failed is tried again without any event, less and less often, until it lands', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await at.clock.advance(1_000)
+  at.isDiskBroken = true
+  at.tries.length = 0
+  await state($, 'waiting', 'permission prompt')
+  await at.clock.advance(10 * 60_000)
+  expect(at.last().state).toBe('working')
+
+  const gaps = at.tries.slice(1).map((time, i) => time - (at.tries[i] ?? 0))
+  expect(gaps.length).toBeGreaterThan(5)
+  expect(gaps).toEqual([...gaps].sort((a, b) => a - b))
+  expect(gaps[0]).toBeGreaterThanOrEqual(1_000)
+  expect(gaps[0]).toBeLessThanOrEqual(5_000)
+  expect(gaps[gaps.length - 1]).toBe(60_000)
+
+  at.isDiskBroken = false
+  await at.clock.advance(60_000)
+  expect(at.last()).toMatchObject({ state: 'waiting', why: 'approval' })
+  const { length } = at.tries
+  await at.clock.advance(10 * 60_000)
+  expect(at.tries).toHaveLength(length)
+})
+
+test('a newer write takes the place of the one to be tried again', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await at.clock.advance(1_000)
+  at.isDiskBroken = true
+  await state($, 'waiting', 'permission prompt')
+  await at.clock.settle()
+  at.isDiskBroken = false
+  await state($, 'waiting', 'input needed')
+  await at.clock.advance(1_000)
+  expect(at.last()).toMatchObject({ state: 'waiting', why: 'question' })
+  const { length } = at.tries
+  await at.clock.advance(10 * 60_000)
+  expect(at.tries).toHaveLength(length)
+})
+
+test('a session that left its group no longer tries a failed write', async ($, on) => {
+  const at = world(on, {
+    files: {
+      [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate'),
+      [`${RECORDS}/${APP}.json`]: record(['conversation-1'], 'platform'),
+      [REGISTRY]: 'conversation-1\t2026-12-05\n',
+    },
+  })
+  await open($, at)
+  await at.clock.advance(1_000)
+  at.isDiskBroken = true
+  await state($, 'waiting', 'permission prompt')
+  await at.clock.settle()
+  await $.command.run({ command: 'master-session:master-session', args: 'off' } as Parameters<typeof $.command.run>[0])
+  await at.clock.settle()
+  at.isDiskBroken = false
+  const { length } = at.tries
+  await at.clock.advance(10 * 60_000)
+  expect(at.tries).toHaveLength(length)
+  expect(liveFiles(at)).toEqual([])
+})
+
+test('a sign of life that failed before its write is tried again as one', async ($, on) => {
+  const at = world(on, { files: SUB })
+  await open($, at)
+  await at.clock.advance(1_000)
+  const before = at.writes.length
+  at.isFolderLost = true
+  await at.clock.advance(59_500)
+  expect(at.writes).toHaveLength(before)
+  at.isFolderLost = false
+  await at.clock.advance(5_000)
+  expect(at.writes).toHaveLength(before + 1)
 })
 
 test('a slow write holds up neither the calls nor a later write', async ($, on) => {
