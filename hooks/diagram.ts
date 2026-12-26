@@ -1,6 +1,6 @@
 // The diagram of a session group: where each node goes, and the SVG that
 // draws it. Pure, so the tests can hold it.
-import type { LiveStatus } from '../types'
+import type { Dot, LiveStatus } from '../types'
 import { stateText } from './live'
 import { progressOf } from './parse'
 
@@ -11,9 +11,6 @@ export type Placed = { id: string; x: number; y: number; r: number; label: Box }
 
 /** The whole drawing: `center.id` is '' while there is no master. */
 type Layout = { width: number; height: number; center: Placed; nodes: Placed[] }
-
-/** Messages on their way: `from` and `to` are session ids (`LiveStatus.id`), `at` is when they set off, in ms. */
-export type Dot = { from: string; to: string; count: number; at: number }
 
 export type Scene = {
   center: LiveStatus | null

@@ -79,6 +79,18 @@ export type LiveStatus = {
   at: number
 }
 
+/** Messages on their way: `from` and `to` are session ids (`LiveStatus.id`), `at` is when they set off, in ms. */
+export type Dot = { from: string; to: string; count: number; at: number }
+
+/**
+ * `center` is null while no master is known, or when it is archived, and outside
+ * any group. `ownId` is this session's id among them, left out when it is not there.
+ */
+export type Group = { me: Me; ownId?: string; center: LiveStatus | null; others: LiveStatus[]; dots: Dot[] }
+
+/** The pane's pulse: what the person set, and whether their system asks for less motion. */
+export type Motion = { isOn: boolean; isReduced: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
     'master-session': {
@@ -86,6 +98,13 @@ declare module 'claude-code' {
       agents: Shaped<WorkView[]>
       agentWork: Shaped<Record<string, AgentWork>>
       me: Shaped<Me>
+      /** What the diagram draws; null until it is first read, and while nobody follows it. */
+      group: Shaped<Group | null>
+      /** The session whose details the pane shows: its app id, which a /clear keeps, or without one its own. */
+      opened: Shaped<string | null>
+      /** The session the app would not open, named as in `opened`. */
+      refused: Shaped<string | null>
+      motion: Shaped<Motion>
     }
   }
 }

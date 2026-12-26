@@ -70,7 +70,7 @@ function seed(on: On, state: {
 test('in a master, the pane lists its sub-sessions with step, folder, file and percent', async ($, on) => {
   seed(on, { sessions: [view({})], me: { role: 'master', groups: [GROUP] } })
 
-  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+  for (const surface of ['terminal', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^Sub-sessions/ }))?.text).toBe('Sub-sessions · 1')
     expect((await ui.find({ type: 'Text', text: /billing-api/ }))?.text).toBe('billing-api')
@@ -91,7 +91,7 @@ test('in a sub-session, the pane shows the master first, then the other sub-sess
     me: { role: 'sub', groups: [GROUP] },
   })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /^Master$/ }))?.text).toBe('Master')
   expect((await ui.find({ type: 'Text', text: /platform master/ }))?.text).toBe('platform master')
   expect((await ui.find({ type: 'Text', text: /^Other sub-sessions/ }))?.text).toBe(

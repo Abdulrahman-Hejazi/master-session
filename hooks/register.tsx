@@ -18,8 +18,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentWork, Me, Role, StepStatus, WorkView } from '../types'
-import { addTouch, applyPlan, firstLine, touchOf } from './parse'
+import type { AgentWork, Me, Role } from '../types'
+import { addTouch, applyPlan, touchOf } from './parse'
 import {
   REGISTER_CMD,
   SHELL_TOOLS,
@@ -30,9 +30,9 @@ import {
   toolVerdict,
   type Folders,
 } from './guard'
+import { drawsDiagram, followDiagram, hookPane, leaveDiagram } from './pane'
 import { hookPublisher, roleChanged, startPublishing } from './publish'
 import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
-import { STATE_COLOR, byAttention, overview, queuedLabel, stateLabel, stateOf } from './look'
 import { summaryText } from './summary'
 import { PANE, whileShown } from './watch'
 
@@ -42,7 +42,8 @@ const SUMMARY_COMMANDS = ['subs', 'sub-sessions'] as const
 const REFRESH_MS = 30_000
 
 // Change a tag when that value's fields change: it declines what an
-// earlier version stored, which outlives a reload.
+// earlier version stored, which outlives a reload. pane.tsx declares the
+// first two and `me` as well: each file has to spell out what it reads.
 const sessions = atom({ plugin: 'master-session', key: 'sessions' } as const, [], {
   shape: 'sessions-4',
 })
@@ -55,8 +56,6 @@ const agentWork = atom({ plugin: 'master-session', key: 'agentWork' } as const, 
 const me = atom({ plugin: 'master-session', key: 'me' } as const, { role: 'none', groups: [] }, {
   shape: 'me-1',
 })
-
-const STEP_MARK: Record<StepStatus, string> = { completed: '✓', in_progress: '▸', pending: '○' }
 
 let openedFor: Role = 'none'
 
@@ -92,13 +91,19 @@ async function readList($: EngineInterface) {
 
 let list: { stop: () => void } | undefined
 
-/** Keeps the list fresh while the pane is shown, until it is closed. */
-function followList($: EngineInterface) {
+/**
+ * Keeps what the pane draws fresh while it is shown, until it is closed: the
+ * list, or in its place the diagram where that is drawn. All following starts here.
+ */
+function followPane($: EngineInterface) {
   list?.stop()
   const following = whileShown(
     $,
     async () => {
-      if ((await $.clock.now()) - refreshedAt >= REFRESH_MS) await refresh($)
+      if (await drawsDiagram($)) {
+        following.stop()
+        followDiagram($)
+      } else if ((await $.clock.now()) - refreshedAt >= REFRESH_MS) await refresh($)
     },
     () => following.stop(),
   )
@@ -108,7 +113,7 @@ function followList($: EngineInterface) {
 function openPane($: EngineInterface, role: Role) {
   $.ui
     .open({ id: PANE, title: titleFor(role) })
-    .then(() => followList($))
+    .then(() => followPane($))
     .catch(() => undefined)
 }
 
@@ -129,6 +134,7 @@ async function roleChecked($: EngineInterface, now: Me) {
   if (!same(was, now)) await update($, me, () => now)
   // A pane that is shown reads its list again at its next look.
   if (was.role !== now.role) refreshedAt = -Infinity
+  if (now.role === 'none' && leaveDiagram($)) followPane($)
   openOnce($, now.role)
 }
 
@@ -236,7 +242,7 @@ export const register: Register = on => {
     }
     startPublishing($, now => void roleChecked($, now).catch(() => undefined))
     // After a reload, a pane that stayed open.
-    followList($)
+    followPane($)
 
     return next(e)
   })
@@ -358,112 +364,5 @@ export const register: Register = on => {
   // above, so a call the guard refuses is never counted.
   hookPublisher(on)
 
-  // The pane: a list to scan, not a wall of cards. One line on top says how the
-  // group is doing; each row leads with its name and state, then its progress,
-  // what it is doing now, and where. Colour marks state only.
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const table = $.ui.resolve(e)
-    const { Box, Text } = table
-    // Not every host's table carries Progress yet: a text bar stands in.
-    const Progress = (table as Partial<typeof table>).Progress
-    const sessionList = await read($, sessions)
-    const agentList = await read($, agents)
-    const { role } = await read($, me)
-    const barWidth = Math.max(8, Math.min(24, (e.viewport?.columns ?? 40) - 20))
-
-    const bar = (view: WorkView, percent: number) => {
-      const steps = view.total > 0 ? `${view.done}/${view.total}` : `${Math.round(percent * 100)}%`
-      if (Progress) return <Progress label={`${view.title} progress`} value={percent} valueText={steps} />
-      const filled = Math.round(percent * barWidth)
-
-      return (
-        <Text>
-          <Text color={STATE_COLOR[stateOf(view)] === 'subtle' ? 'subtle' : 'success'}>{'━'.repeat(filled)}</Text>
-          <Text dimColor>{`${'─'.repeat(barWidth - filled)} ${steps}`}</Text>
-        </Text>
-      )
-    }
-
-    const row = (view: WorkView) => {
-      const state = stateOf(view)
-      const isSettled = state === 'done' || state === 'quiet'
-      const latest = view.files[0]
-
-      return (
-        <Box key={view.id} flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between" gap={1}>
-            <Text bold={!isSettled} dimColor={isSettled} wrap="truncate-end">{view.title}</Text>
-            <Text>
-              {view.queued > 0 && <Text color="warning">{`${queuedLabel(view.queued)} · `}</Text>}
-              <Text color={STATE_COLOR[state]}>{stateLabel(view)}</Text>
-            </Text>
-          </Box>
-          <Box flexDirection="column" paddingLeft={2}>
-            {view.percent !== null && bar(view, view.percent)}
-            {view.steps.map((step, i) => (
-              <Text
-                key={`step-${i}`}
-                bold={step.status === 'in_progress' && !isSettled}
-                dimColor={step.status === 'pending' || isSettled}
-                wrap="truncate-end"
-              >
-                <Text color={step.status === 'completed' ? 'success' : undefined}>{STEP_MARK[step.status]}</Text>
-                {` ${firstLine(step.content, 140)}`}
-              </Text>
-            ))}
-            {view.steps.length === 0 && view.current !== '' && (
-              <Text dimColor={isSettled} wrap="wrap">{firstLine(view.current, 140)}</Text>
-            )}
-            {view.finished.length > 0 && (
-              <Text dimColor wrap="truncate-end">
-                {`Done earlier · ${view.finished.length}: ${view.finished.slice(0, 2).map(one => firstLine(one, 60)).join(' · ')}`}
-              </Text>
-            )}
-            {view.percent === null && view.current === '' && <Text dimColor>No task list yet</Text>}
-            {view.folders.length > 0 && (
-              <Text dimColor wrap="truncate-end">{`in ${view.folders.join(', ')}`}</Text>
-            )}
-            {!isSettled && latest !== undefined && (
-              <Text dimColor wrap="truncate-start">{`${latest.action} ${latest.path}`}</Text>
-            )}
-          </Box>
-        </Box>
-      )
-    }
-
-    const section = (heading: string, views: WorkView[], empty?: string) => (
-      <Box flexDirection="column" gap={1}>
-        <Box flexDirection="row" justifyContent="space-between" gap={1}>
-          <Text bold>{heading}</Text>
-          {views.length > 1 && <Text dimColor wrap="truncate-start">{overview(views)}</Text>}
-        </Box>
-        {views.length === 0 && empty !== undefined && <Text dimColor wrap="wrap">{empty}</Text>}
-        {byAttention(views).map(row)}
-      </Box>
-    )
-
-    const masters = sessionList.filter(view => view.role === 'master')
-    const rest = role === 'none' ? sessionList : sessionList.filter(view => view.role !== 'master')
-
-    return (
-      <Box flexDirection="column" gap={1}>
-        {role === 'sub' &&
-          section('Master', masters, 'Not found yet. It shows once the master writes to its transcript.')}
-        {role === 'master' &&
-          section(
-            `Sub-sessions · ${rest.length}`,
-            rest,
-            'None yet. Sessions you start from here show up with their task-list progress.',
-          )}
-        {role === 'sub' && section(`Other sub-sessions · ${rest.length}`, rest, 'No other sub-sessions in this group.')}
-        {role === 'none' &&
-          section(
-            `Active in the last 30 minutes · ${rest.length}`,
-            rest,
-            'No other session was active. Register a master with /master-session:master-session to follow a group here.',
-          )}
-        {agentList.length > 0 && section(`Subagents · ${agentList.length}`, agentList)}
-      </Box>
-    )
-  })
+  hookPane(on)
 }

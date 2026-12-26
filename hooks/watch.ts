@@ -4,17 +4,16 @@
 // While the pane is not shown it asks only whether it is, and touches no file.
 import type { EngineInterface } from 'claude-code'
 
-import type { LiveStatus, Me } from '../types'
-import { GLIDE_MS, type Dot } from './diagram'
+import type { Dot, Group, LiveStatus, Me } from '../types'
+import { GLIDE_MS } from './diagram'
 import { fromTranscript, inGroup, parseStatus, settle } from './live'
 import { liveFileName } from './publish'
 import { liveDir, readUnpublished, type AppSessions, type Self, type Started } from './sessions'
-import { readSettings } from './settings'
+import { readSettings, type Settings } from './settings'
+
+export type { Group }
 
 export const PANE = 'sub-sessions'
-
-/** `center` is null while no master is known, or when it is archived, and outside any group. */
-export type Group = { me: Me; center: LiveStatus | null; others: LiveStatus[]; dots: Dot[] }
 
 /** How often a pane is looked at, and while it is shown, its group's files. */
 const CHECK_MS = 500
@@ -227,6 +226,7 @@ function groupOf(reader: Reader, ownId: string, now: number): Omit<Group, 'dots'
 
   return {
     me: { role: me.role, groups: me.groups },
+    ownId: own && around.includes(own) ? own.status.id : undefined,
     center: middle && around.includes(middle) ? shown(middle) : null,
     others: others.map(shown),
   }
@@ -297,13 +297,21 @@ export async function readGroup(
   return groupNow(reader, await $.session.id(), now).group
 }
 
-/** Follows the group while the pane is shown, and tells of each change that would be drawn. */
-export function watchGroup($: EngineInterface, onChange: (group: Group) => void): { stop: () => void } {
+/**
+ * Follows the group while the pane is shown, and tells of each change that
+ * would be drawn, of the group or of the motion setting.
+ */
+export function watchGroup(
+  $: EngineInterface,
+  onChange: (group: Group, settings: Settings) => void,
+  whenClosed?: () => void,
+): { stop: () => void } {
   const reader = newReader()
   let drawn = ''
   let isStopped = false
-  const watcher = whileShown($, async () => {
-    if (!(await readSettings($)).pane) return
+  const look = async () => {
+    const settings = await readSettings($)
+    if (!settings.pane) return
     await readFiles($, reader.files)
     const startedAt = await $.clock.now()
     if (reader.records === null || startedAt - reader.records.readAt >= RECORDS_MS) {
@@ -315,11 +323,12 @@ export function watchGroup($: EngineInterface, onChange: (group: Group) => void)
     const ownId = await $.session.id()
     // Read again: a dot sets off when it is seen, not when a slow read began.
     const { group, hasNewDot } = groupNow(reader, ownId, await $.clock.now())
-    const part = drawnPart(group)
+    const part = `${settings.motion}${drawnPart(group)}`
     if (isStopped || (part === drawn && !hasNewDot)) return
     drawn = part
-    onChange(group)
-  })
+    onChange(group, settings)
+  }
+  const watcher = whileShown($, look, whenClosed)
 
   return {
     stop: () => {
