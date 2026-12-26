@@ -68,6 +68,8 @@ const titleFor = (role: Role) =>
 
 let refreshing: Promise<void> | undefined
 let refreshedAt = -Infinity
+/** How often a role check changed `me`. Within one event `read` keeps answering with what stood at first. */
+let roleChanges = 0
 
 /** Reads what the pane's list and /subs show. Who asks while it is being read waits for that. */
 function refresh($: EngineInterface): Promise<void> {
@@ -81,17 +83,20 @@ function refresh($: EngineInterface): Promise<void> {
 async function readList($: EngineInterface) {
   const now = await $.clock.now()
   refreshedAt = now
+  const changesBefore = roleChanges
   const found = await readSessions($, now)
   const was = await read($, me)
-  // Right after a /clear the disk does not know this conversation yet, so it
-  // names no group: only the role check takes a session out of one.
-  if (found.me.role !== 'none' || was.role === 'none') {
+  // A role check that ended meanwhile knows better. Right after a /clear the
+  // disk does not know this conversation yet, so it names no group: only the
+  // role check takes a session out of one.
+  const isNewest = roleChanges === changesBefore
+  if (isNewest && (found.me.role !== 'none' || was.role === 'none')) {
     if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
     if (!same(was, found.me)) await update($, me, () => found.me)
   }
   const nextAgents = await readAgents($, now)
   if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
-  openOnce($, found.me.role)
+  if (isNewest) openOnce($, found.me.role)
 }
 
 let list: { stop: () => void } | undefined
@@ -119,10 +124,12 @@ function leaveList() {
 /**
  * The list and the diagram are each followed while an attached surface draws
  * them. Every look at an open pane chooses again; a closed one has no follower.
+ * Off screen all stays as it is, so the pane is the same when the person returns.
  */
 async function chooseFollowers($: EngineInterface) {
-  const { isDiagram, isList } = await drawnViews($)
-  if (list === undefined && !isDiagramFollowed()) return
+  const views = await drawnViews($)
+  if (views === null || (list === undefined && !isDiagramFollowed())) return
+  const { isDiagram, isList } = views
   if (isDiagram) followDiagram($, () => chooseFollowers($))
   else leaveDiagram($)
   if (isList) followList($)
@@ -156,7 +163,10 @@ async function roleChecked($: EngineInterface, now: Me) {
   // It opens with its list read.
   if (isToOpen(now.role)) await refresh($).catch(() => undefined)
   const was = await read($, me)
-  if (!same(was, now)) await update($, me, () => now)
+  if (!same(was, now)) {
+    roleChanges += 1
+    await update($, me, () => now)
+  }
   if (was.role !== now.role) {
     // A pane that is shown reads its list again at its next look.
     refreshedAt = -Infinity

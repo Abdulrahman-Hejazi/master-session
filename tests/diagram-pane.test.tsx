@@ -66,8 +66,13 @@ function masterWorld(on: On, others: LiveStatus[] = SIX, surfaces: RenderSurface
       [REGISTRY]: 'conversation-1\t2026-12-05\n',
     },
   })
-  on('session.surfaces', () => ({ value: surfaces }))
+  on('session.surfaces', () => {
+    if (app.isFailing) throw new Error('not known')
+    return { value: surfaces }
+  })
   const app = {
+    /** Asked for its surfaces, the app fails. */
+    isFailing: false,
     opened,
     surfaces,
     /** What the app answers to Open session. */
@@ -108,6 +113,17 @@ const show = (at: At, isShown: boolean) => {
 }
 /** Which surfaces the session draws on from now on. */
 const attach = (at: At, ...surfaces: RenderSurface[]) => void at.app.surfaces.splice(0, Infinity, ...surfaces)
+/** The person goes to another session, and comes back to this one. */
+const leave = (at: At) => {
+  attach(at)
+  show(at, false)
+}
+const comeBack = (at: At, surface: RenderSurface = 'desktop') => {
+  attach(at, surface)
+  show(at, true)
+}
+const setMaster = ($: Engine, args: '' | 'off') =>
+  $.command.run({ command: 'master-session:master-session', args } as Parameters<typeof $.command.run>[0])
 const subs = ($: Engine) => $.command.run({ command: 'subs', args: '' } as Parameters<typeof $.command.run>[0])
 /** This session runs /clear; the app and the disk know nothing of its new conversation yet. */
 async function clear($: Engine, at: At) {
@@ -748,5 +764,133 @@ test('a long path loses its start, never its file name', async ($, on) => {
   expect(rows[1]).toMatch(/^edit …\/(.+\/)?invoice-total\.test\.ts$/)
   expect(rows[2]).toMatch(/^edit ….*end\.ts$/)
   for (const one of rows) expect(one.length).toBeLessThanOrEqual(44)
+  await ui.unmount()
+})
+
+for (const isOpen of [false, true]) {
+  test(`coming back to the session is like coming back to the tab, with ${isOpen ? 'details' : 'the diagram'} open`, async ($, on) => {
+    const at = masterWorld(on)
+    const ui = await shown($, at)
+    if (isOpen) await ui.press({ key: 'node:billing-api' })
+    const before = JSON.stringify(await ui.drawn())
+    const isSame = async () => JSON.stringify(await ui.drawn()) === before
+
+    const calls: string[][] = []
+    for (const [away, back] of [[() => show(at, false), () => show(at, true)], [() => leave(at), () => comeBack(at)]] as const) {
+      away()
+      await at.clock.advance(5_000)
+      expect(await isSame()).toBe(true)
+      at.fsCalls.length = 0
+      back()
+      expect(await isSame()).toBe(true)
+      await at.clock.advance(1_000)
+      expect(await isSame()).toBe(true)
+      calls.push([...at.fsCalls])
+    }
+    expect(calls[0]?.length).toBeGreaterThan(0)
+    expect(calls[1]).toEqual(calls[0])
+    await ui.unmount()
+  })
+}
+
+test('a message does not fly twice when the person leaves the session and comes back', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  at.app.publish({ ...API, messages: [sent(at.clock.now(), appOf('infra'))] })
+  await at.clock.advance(500)
+  expect(await dotsOf(ui)).toBe(1)
+  leave(at)
+  await at.clock.advance(2_000)
+  comeBack(at)
+  for (let looks = 0; looks < 3; looks += 1) {
+    await at.clock.advance(500)
+    expect(await ui.find({ type: 'Svg' })).toBeDefined()
+    expect(await dotsOf(ui)).toBe(0)
+  }
+  await ui.unmount()
+})
+
+test('a session that comes back on another surface gets the follower of what that draws', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  leave(at)
+  await at.clock.advance(5_000)
+  comeBack(at, 'terminal')
+  await at.clock.advance(1_000)
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 0 })
+  expect(at.fsCalls.filter(one => one === 'list C:/cfg/projects')).toHaveLength(2)
+
+  leave(at)
+  await at.clock.advance(5_000)
+  comeBack(at)
+  await at.clock.advance(1_000)
+  expect(await ui.find({ type: 'Svg' })).toBeDefined()
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
+  await ui.unmount()
+})
+
+test('a group that is left and joined again while the session is off screen is right on return', async ($, on) => {
+  on('command.run', () => ({ text: '' }))
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  leave(at)
+  await setMaster($, 'off')
+  await at.clock.advance(5_000)
+  comeBack(at)
+  await at.clock.advance(1_000)
+  expect(await ui.find({ type: 'Text', text: /^Active in the last 30 minutes/ })).toBeDefined()
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 0 })
+
+  leave(at)
+  await setMaster($, '')
+  await at.clock.advance(5_000)
+  comeBack(at)
+  await at.clock.advance(1_000)
+  expect(await ui.find({ type: 'Svg' })).toBeDefined()
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
+  await ui.unmount()
+})
+
+test('after a reload off screen the return is noticed', async ($, on) => {
+  const at = masterWorld(on, SIX, [])
+  at.panes = [{ id: 'sub-sessions', title: 'Sub-sessions', isShown: false, isFocused: false, isPlaced: false }]
+  at.isOpenedShown = false
+  await start($)
+  await at.clock.advance(5_000)
+  comeBack(at)
+  await at.clock.advance(1_000)
+  const ui = await mount($)
+  expect(await ui.find({ type: 'Svg' })).toBeDefined()
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
+  await ui.unmount()
+})
+
+test('while the app cannot tell its surfaces, the diagram stays', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  at.app.isFailing = true
+  expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
+  expect(await ui.find({ type: 'Svg' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('off while the list is being read takes the role back for good', async ($, on) => {
+  const at = masterWorld(on, SIX, ['terminal'])
+  await start($)
+  await at.clock.advance(1_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBeDefined()
+
+  // This read has the registry from before, and ends after the role check.
+  at.listTakesMs = 2_000
+  const asked = subs($)
+  await at.clock.advance(100)
+  at.listTakesMs = 0
+  await setMaster($, 'off')
+  await at.clock.advance(5_000)
+  await asked
+  expect(await ui.find({ type: 'Text', text: /^Active in the last 30 minutes/ })).toBeDefined()
+  await at.clock.advance(60_000)
+  expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBe(undefined)
   await ui.unmount()
 })

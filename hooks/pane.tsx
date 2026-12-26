@@ -57,12 +57,10 @@ const LESS_MOTION = 'less-motion'
 
 let diagram: { stop: () => void } | undefined
 
-/**
- * Which of the two views the attached surfaces draw. With none attached it is
- * the list, whose follower then finds out when one comes.
- */
-export async function drawnViews($: EngineInterface): Promise<{ isDiagram: boolean; isList: boolean }> {
+/** Which of the two views the attached surfaces draw; null while the session is off screen, or that is not known. */
+export async function drawnViews($: EngineInterface): Promise<{ isDiagram: boolean; isList: boolean } | null> {
   const surfaces: readonly string[] = await $.session.surfaces().catch(() => [])
+  if (surfaces.length === 0) return null
   const isDiagram = surfaces.includes('desktop') && (await read($, me)).role !== 'none'
 
   return { isDiagram, isList: !isDiagram || surfaces.some(one => one !== 'desktop') }
