@@ -108,7 +108,7 @@ export function place(ids: string[], width: number): Layout {
 const NARROWEST = 320
 /**
  * A cell of the pane in pixels. Hooks cannot learn it, so both are on the small
- * side: a drawing that is too wide would be made smaller than its buttons.
+ * side: the app makes a drawing that is too wide narrower, and its buttons miss it.
  */
 const COLUMN = 7
 const ROW_HEIGHT = 16
@@ -124,7 +124,8 @@ export function sizeIn(pane: { count: number; columns: number; rows: number }): 
   const ids = Array.from({ length: pane.count }, (_, index) => `${index}`)
   const { height } = place(ids, NARROWEST)
   const byHeight = Math.max(READABLE, ((pane.rows - ROWS_AROUND) * ROW_HEIGHT) / height)
-  const zoom = Math.max(1, Math.min(LARGEST, room / NARROWEST, byHeight))
+  // In a pane narrower than the narrowest drawing, all of it is made smaller.
+  const zoom = Math.min(LARGEST, room / NARROWEST, byHeight)
 
   return { width: Math.max(NARROWEST, Math.floor(room / zoom)), zoom }
 }

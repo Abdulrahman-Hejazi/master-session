@@ -173,17 +173,17 @@ test('the drawing fills the pane it is in, as far as its height lets it', () => 
         const { width, zoom } = sizeIn({ count, columns, rows })
         expect(Number.isInteger(width)).toBe(true)
         expect(width).toBeGreaterThanOrEqual(320)
-        expect(zoom).toBeGreaterThanOrEqual(1)
+        expect(zoom).toBeGreaterThan(0)
         expect(zoom).toBeLessThanOrEqual(2)
-        // Never wider than the pane, unless the pane is narrower than the smallest drawing.
-        expect(width * zoom).toBeLessThanOrEqual(Math.max(320, columns * 7) + 1)
+        // Never wider than the pane: the app would make it narrower and leave the buttons where they are.
+        expect(width * zoom).toBeLessThanOrEqual(columns * 7 + 0.01)
       }
 })
 
 test('a low pane scrolls before its texts get small, and a narrow one goes first', () => {
   expect(sizeIn({ count: 12, columns: 78, rows: 20 }).zoom).toBe(1.25)
   expect(sizeIn({ count: 6, columns: 78, rows: 30 }).zoom).toBeLessThan(sizeIn({ count: 6, columns: 78, rows: 46 }).zoom)
-  expect(sizeIn({ count: 6, columns: 40, rows: 80 })).toEqual({ width: 320, zoom: 1 })
+  expect(sizeIn({ count: 6, columns: 40, rows: 80 })).toEqual({ width: 320, zoom: 0.875 })
 })
 
 test('each state has its class and its words', () => {

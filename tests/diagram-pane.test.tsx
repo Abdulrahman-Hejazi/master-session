@@ -188,26 +188,41 @@ test('each node has a button over it, named, that reaches its right and bottom e
   await ui.unmount()
 })
 
-test('the drawing grows with the pane, and the buttons with it', async ($, on) => {
+test('the drawing grows with the pane, and each button is as big as its circle', async ($, on) => {
   const at = masterWorld(on)
   const ui = await shown($, at)
   const seen = async (bodyColumns: number, bodyRows: number) => {
     await ui.redraw({ ...PANE.props, bodyColumns, scroll: { offset: 0, bodyRows } })
-    const { source, ...size } = (await ui.find({ type: 'Svg' }))?.props as { source: string; width?: number; height?: number }
-    expect(size.height).toBe(undefined)
-    expect(source).toContain(` width="${size.width}" `)
-    const boxOf = async (key: string) => {
-      const { width, height } = ((await ui.find({ key }))?.children[0] as FoundElement).props
-      return [width, height]
+    const drawing = await svgOf(ui)
+    const size = /viewBox="0 0 (\d+) \d+" width="(\d+)" height="(\d+)"/.exec(drawing?.source ?? '')
+    const [units, width, height] = [Number(size?.[1]), Number(size?.[2]), Number(size?.[3])]
+    // The app gives an animated drawing without a height 150 pixels, whatever its shape.
+    expect([drawing?.width, drawing?.height]).toEqual([width, height])
+    const zoom = width / units
+    for (const [key, r] of [['node:auth-service', 20], ['node:conversation-1', 31]] as const) {
+      const cover = ((await ui.find({ key }))?.children[0] as FoundElement).props as { width: number; height: number }
+      expect(Math.abs(cover.width - 2 * r * zoom)).toBeLessThan(1)
+      expect(cover.height).toBe(cover.width)
     }
 
-    return { width: size.width, node: await boxOf('node:auth-service'), master: await boxOf('node:conversation-1') }
+    return width
   }
-  expect(await seen(40, 40)).toEqual({ width: 320, node: [5, 2], master: [8, 3] })
-  const wide = await seen(78, 46)
-  expect(wide.width).toBeGreaterThan(540)
-  expect(wide.node).toEqual([8, 3])
-  expect(wide.master).toEqual([12, 5])
+  expect(await seen(78, 46)).toBeGreaterThan(540)
+  expect(await seen(46, 46)).toBeLessThanOrEqual(322)
+  // Narrower than the smallest drawing, it is made smaller as a whole.
+  expect(await seen(36, 46)).toBeLessThanOrEqual(252)
+  await ui.unmount()
+})
+
+test('nothing is drawn over a circle to hold its button', async ($, on) => {
+  const at = masterWorld(on)
+  const ui = await shown($, at)
+  for (const { key } of await nodesOf(ui)) {
+    const [cover, ...rest] = ((await ui.find({ key: `${key}` }))?.children ?? []) as FoundElement[]
+    expect(rest).toEqual([])
+    expect(cover?.type).toBe('Svg')
+    expect(cover?.props.source).toMatch(/^<svg [^>]*><\/svg>$/)
+  }
   await ui.unmount()
 })
 

@@ -12,6 +12,15 @@ Checked 2026-12-26 in the desktop app (Claude Code 2.1.358, Windows, 6 logical c
 - **Less motion:** a `Client` reports `isMotionReduced` to the plugin through `surface.post`; also keep `@media (prefers-reduced-motion: reduce)` in the SVG.
 - **Settings:** `$.store` is shared by running sessions.
 
+## Learned in the first real try
+
+- **An `isInteractive` Svg needs a height.** Without one the app gives its frame 150 pixels, whatever the
+  types say, and the drawing shrinks into it while the buttons keep the full width.
+- **`color="transparent"` on a Text draws in plain ink.** A button's invisible content is an empty Svg
+  picture, sized in pixels like its circle, not a Box sized in cells.
+- **`bodyColumns` and `bodyRows` tell the pane's size** well enough to choose the drawing's: a column was
+  about 7.8 pixels.
+
 ## Answers
 
 | # | Question | Result |

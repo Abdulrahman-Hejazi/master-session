@@ -224,6 +224,9 @@ const countLine = (others: LiveStatus[]) =>
 
 const nameOf = (status: LiveStatus) => status.title || 'Untitled'
 
+/** What a node's button holds: a picture of nothing. */
+const CLEAR = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+
 const LIVE_COLOR = { working: 'success', waiting: 'warning', idle: 'subtle' } as const
 
 async function groupView($: EngineInterface, table: Table, now: Group, pane: { columns: number; rows: number }) {
@@ -267,15 +270,9 @@ async function groupView($: EngineInterface, table: Table, now: Group, pane: { c
           label={`${nameOf(status)}: ${stateText(status)}`}
           onPress={() => showDetails($, keyOf(status))}
         >
-          <Box
-            width={Math.ceil((id === layout.center.id ? 8 : 5) * zoom)}
-            height={Math.ceil((id === layout.center.id ? 3 : 2) * zoom)}
-            justifyContent="center"
-            alignItems="center"
-          >
-            {/* A card that paints nothing would show its label over the drawing. */}
-            <Text color="transparent">·</Text>
-          </Box>
+          {/* Nothing to see, in pixels as its circle is: the app counts a Box in cells, and
+              draws a transparent Text in plain ink. */}
+          <Svg source={CLEAR} alt="" width={Math.round(2 * r * zoom)} height={Math.round(2 * r * zoom)} />
         </Button>
       </Box>
     )
@@ -295,10 +292,16 @@ async function groupView($: EngineInterface, table: Table, now: Group, pane: { c
         <Text dimColor>{countLine(now.others)}</Text>
         <Client key={LESS_MOTION} module="./motion.tsx" width={1} height={1} />
       </Box>
-      {/* The drawing is all that is in it: the spots are measured against it. No
-          height, so a drawing the app makes narrower keeps its shape. */}
+      {/* The drawing is all that is in it: the spots are measured against it. Without a
+          height the app gives it 150 pixels. */}
       <Box mono flexDirection="column" alignSelf="center">
-        <Svg source={source} alt={alt} width={Math.round(layout.width * zoom)} isInteractive />
+        <Svg
+          source={source}
+          alt={alt}
+          width={Math.round(layout.width * zoom)}
+          height={Math.round(layout.height * zoom)}
+          isInteractive
+        />
         {nodes.map(spot)}
       </Box>
       <Text dimColor wrap="wrap">Click a session to see its details.</Text>
