@@ -66,6 +66,9 @@ export type AgentType =
   | 'docs-writer'
   | 'git-agent'
 
+/** How those agents work: each stays until the session ends, or does one task and is gone. */
+export type AgentMode = 'keep' | 'task'
+
 /** The status record a session publishes: no message text, no file contents. */
 export type LiveStatus = {
   v: 1
