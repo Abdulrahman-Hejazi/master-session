@@ -44,6 +44,21 @@ plugin there is no guard, pane or registration, so keep both if you can.
 **Start.** In the session you want as the master, run the skill's command. Add `off` to hand the
 role back (`/master-session:master-session off`).
 
+## Git rules
+
+The plugin brings no git rules. A sub-session follows your own `CLAUDE.md`
+(`~/.claude/CLAUDE.md`, for every project) or a project's `CLAUDE.md`, for that one. Without any,
+Claude Code's defaults apply: it commits or pushes only when you ask.
+
+To set rules, write them there. For example:
+
+```markdown
+# Git
+- Ask me before every commit, push and merge.
+- Follow the repository's branch policy.
+- Keep the plans and notes in `docs/` out of git.
+```
+
 ## The guard
 
 The guard is a guardrail, not a sandbox. It catches the ways a well-meaning model usually reaches

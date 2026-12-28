@@ -75,11 +75,12 @@ Context in chat dies with compaction or a restart; a file doesn't.
   Update it when it changes. The approval is recorded in the file, not only in chat.
 - Investigations and reviews go in `docs/<topic>/` with a `README.md`.
 - Update the existing file when a plan changes; don't fork near-duplicates.
-- `docs/` stays out of git. When a sub-session works in a repo that has a `docs/` folder of
-  yours, ask it to confirm the folder is git-ignored.
 
-**The git rules**, wherever a brief or plan mentions them: follow the repo's branch policy,
-keep `docs/` out of git, and no push or merge without the user's OK.
+**Git rules are the user's.** This skill brings none. A sub-session follows the user's `CLAUDE.md`
+and the project's, and asks the user itself when a rule says to ask. In a brief, pass on what the
+user said about git here, in their words, and add no rule of your own. When a sub-session works in
+the folder that holds your `docs/`, tell it which files there are yours: unless the user wants them
+committed, it leaves them out.
 
 ## 3. Route each request to its owning sub-session
 
@@ -133,15 +134,15 @@ list.
 **Small, clear, self-contained → start it straight away.** No plan file, no approval round.
 Examples: "open a session for billing-api and check MR !42's comments from Alex Kim and
 validate them", "open a session on <repo>", a read-only question for a repo. Write a good
-brief instead: repo/folder, the exact ask in the user's words, what done looks like, the git
-rules (section 2), and how to report back (section 3). Then tell the user the new session's
-name and link.
+brief instead: repo/folder, the exact ask in the user's words, what done looks like, what the
+user said about git (section 2), and how to report back (section 3). Then tell the user the new
+session's name and link.
 
 **Large or ambiguous → plan file and approval first.** That covers building something,
 multi-step code changes, cross-service work, and open design questions.
 1. Write `docs/plans/sessions/<yyyy-mm-dd>-<session-name>.md`: goal, repo/folder, branch
-   policy, scope (in/out), what done looks like, the docs it should read first, and the git
-   rules (section 2).
+   policy, scope (in/out), what done looks like, the docs it should read first, and what the user
+   said about git (section 2).
 2. Show the user the path and a short summary. Wait for an explicit yes.
 3. Set the file's status to `APPROVED <date>`, then start the session. The brief points at the
    plan file instead of retelling it.
