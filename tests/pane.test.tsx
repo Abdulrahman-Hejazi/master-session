@@ -70,7 +70,7 @@ function seed(on: On, state: {
 test('in a master, the pane lists its sub-sessions with step, folder, file and percent', async ($, on) => {
   seed(on, { sessions: [view({})], me: { role: 'master', groups: [GROUP] } })
 
-  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+  for (const surface of ['terminal', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^Sub-sessions/ }))?.text).toBe('Sub-sessions · 1')
     expect((await ui.find({ type: 'Text', text: /billing-api/ }))?.text).toBe('billing-api')
@@ -91,7 +91,7 @@ test('in a sub-session, the pane shows the master first, then the other sub-sess
     me: { role: 'sub', groups: [GROUP] },
   })
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /^Master$/ }))?.text).toBe('Master')
   expect((await ui.find({ type: 'Text', text: /platform master/ }))?.text).toBe('platform master')
   expect((await ui.find({ type: 'Text', text: /^Other sub-sessions/ }))?.text).toBe(
@@ -164,6 +164,28 @@ Review the plan.`,
     JSON.stringify({ type: 'user', message: { content: brief } }),
   ].join('\n')
   expect(groupOfHead(quoted)).toBe(null)
+})
+
+test("another session's message is a brief only when it opens the session's first conversation", () => {
+  const row = (type: string, content: unknown) => JSON.stringify({ type, message: { content } })
+  const message = (text: string) =>
+    row('user', `Another Claude session sent a message:\n<cross-session-message from="${GROUP}" from-name="web-app">\n${text}`)
+  const brief = `Shared notes folder for this group of sessions: C:\\notes\\side-session-notes\\${GROUP}`
+  const head = (...rows: string[]) => [JSON.stringify({ type: 'bridge-session' }), ...rows].join('\n')
+
+  expect(groupOfHead(head(message('Review the plan.')))).toBe(GROUP)
+  expect(groupOfHead(head(row('user', 'hi'), message('Done')))).toBe(null)
+  expect(groupOfHead(head(row('user', 'hi'), row('user', 'go on'), message('Done')))).toBe(null)
+  // Nor one that quotes a brief.
+  expect(groupOfHead(head(row('user', 'hi'), message(brief)))).toBe(null)
+  // A prompt with a picture is a list, and comes first all the same.
+  expect(groupOfHead(head(row('user', [{ type: 'text', text: 'look' }]), message('Done')))).toBe(null)
+  expect(groupOfHead(head(row('assistant', []), message('Done')))).toBe(null)
+
+  // In a conversation not known to be the first, no message counts; the app's own brief does.
+  expect(groupOfHead(head(message('Review the plan.')), false)).toBe(null)
+  expect(groupOfHead(head(message(brief)), false)).toBe(null)
+  expect(groupOfHead(head(row('user', 'hi'), row('user', brief)), false)).toBe(GROUP)
 })
 
 test('group mentions, start_session calls and the registry are found', async () => {

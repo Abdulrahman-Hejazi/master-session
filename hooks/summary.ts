@@ -1,76 +1,157 @@
 // The group as plain text: the reply of /subs (and /sub-sessions), so the group can be
 // checked from any surface, the mobile app included, which draws no panes.
-import type { Role, StepStatus, WorkView } from '../types'
-import { queuedLabel } from './look'
-import { compact } from './parse'
+import type { Group, LiveState, LiveStatus } from '../types'
+import { shorten } from './diagram'
+import { queuedIn, settle, stateText } from './live'
+import { STEP_MARK, agentText, contextText, earlierText, fitPath, queuedLabel } from './look'
+import { foldersOf, progressOf, stepsOf } from './parse'
 
-const MAX_FILES = 2
-/** Steps from earlier task lists shown per session. */
-const MAX_DONE_EARLIER = 5
+/** A name in the summary, and what a session is doing. */
+const MAX_TEXT = 40
+/** A line of one session's details. */
+const MAX_LINE = 80
+const MAX_PATH = 60
 
-const MARK: Record<StepStatus, string> = { completed: '✓', in_progress: '▸', pending: '○' }
+const MARK: Record<LiveState, string> = { waiting: '!', working: '▸', idle: '•' }
+const MASTER_MARK = '★'
+/** What needs the person first. */
+const ORDER = ['waiting', 'working', 'idle'] as const
 
-const cut = (text: string) => (text.length > 140 ? `${text.slice(0, 139)}…` : text)
+/** Text from another session, on one line. A bidirectional control would turn the rest of it around. */
+const flat = (text: string) =>
+  text
+    .replace(/\p{Bidi_Control}/gu, '')
+    .replace(/[\s\p{Cc}]+/gu, ' ')
+    .trim()
 
-function progress(view: WorkView): string {
-  if (view.percent === null) return 'no task list'
-  const pct = `${Math.round(view.percent * 100)}%`
+/**
+ * The answer is drawn as markdown: this makes another session's text show as it
+ * was written, an entity such as `&lt;` included. It goes over the text once it
+ * is cut, so that no escape is split.
+ */
+const escaped = (text: string) => text.replace(/[\\`*_~[\]<]|&(?=#?\w+;)/g, '\\$&')
 
-  return view.total > 0 ? `${view.done}/${view.total} steps (${pct})` : pct
+const shown = (text: string, max: number) => escaped(shorten(flat(text), max))
+
+/** Two spaces keep a line break that markdown would otherwise take for a space. */
+const block = (lines: string[]) => lines.join('  \n')
+
+const nameOf = (status: LiveStatus) => flat(status.title) || 'Untitled'
+const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1)
+const queuedPart = (status: LiveStatus) => {
+  const queued = queuedIn(status)
+
+  return queued > 0 ? ` · ${queuedLabel(queued)}` : ''
 }
 
-function block(view: WorkView): string[] {
-  const mark = view.role === 'master' ? '★' : '•'
-  const queued = view.queued > 0 ? ` · ${queuedLabel(view.queued)}` : ''
-  const lines = [`${mark} ${view.title} · ${view.status} · ${progress(view)}${queued}`]
-  // Every step of the task list, marked; without one, what it is doing now.
-  for (const step of view.steps) lines.push(`   ${MARK[step.status]} ${cut(step.content)}`)
-  const isRunningShown = view.steps.some(step => step.status === 'in_progress' && step.content === view.current)
-  if (view.current !== '' && !isRunningShown) lines.push(`   ${view.steps.length > 0 ? '·' : '▸'} ${cut(view.current)}`)
-  const earlier = view.finished.slice(0, MAX_DONE_EARLIER)
-  if (earlier.length > 0) {
-    const more = view.finished.length - earlier.length
-    lines.push(`   Done earlier${more > 0 ? ` (latest ${earlier.length} of ${view.finished.length})` : ''}:`)
-    for (const step of earlier) lines.push(`     ✓ ${cut(step)}`)
-  }
-  if (view.folders.length > 0) lines.push(`   Folders: ${view.folders.join(', ')}`)
-  for (const file of view.files.slice(0, MAX_FILES)) {
-    lines.push(`   ${file.action} ${compact(file.path)}`)
-  }
+/** Why it waits, or the step it is on. */
+function doing(status: LiveStatus): string {
+  if (status.state === 'waiting') return lowerFirst(stateText(status))
 
-  return lines
+  return flat(progressOf(status.steps, status.state === 'idle').current) || status.state
 }
 
-function section(title: string, views: WorkView[], empty: string): string[] {
-  return [title, ...(views.length === 0 ? [`   ${empty}`] : views.flatMap(block))]
+function lineOf(mark: string, status: LiveStatus): string {
+  const { done, total } = progressOf(status.steps, status.state === 'idle')
+  const steps = total > 0 ? ` ${done}/${total}` : ''
+
+  return `${mark} ${shown(nameOf(status), MAX_TEXT)}${steps}: ${shown(doing(status), MAX_TEXT)}${queuedPart(status)}`
 }
 
-/** The whole group, as /subs replies it. */
-export function summaryText(role: Role, sessions: WorkView[], agents: WorkView[]): string {
-  const masters = sessions.filter(view => view.role === 'master')
-  const rest = role === 'none' ? sessions : sessions.filter(view => view.role !== 'master')
-  const working = rest.filter(view => view.isActive).length
-  const queued = rest.reduce((sum, view) => sum + view.queued, 0)
-  const waiting = queued > 0 ? `, ${queuedLabel(queued)}` : ''
-  const parts: string[][] = []
+function idleName(status: LiveStatus): string {
+  const queued = queuedIn(status)
 
-  if (role === 'master') {
-    parts.push(section(`Sub-sessions (${rest.length}, ${working} working${waiting})`, rest, 'No sub-sessions yet.'))
-  } else if (role === 'sub') {
-    parts.push(section('Master', masters, 'Master not found yet.'))
-    parts.push(section(`Other sub-sessions (${rest.length})`, rest, 'None in this group.'))
-  } else {
-    parts.push(
-      section(
-        `Active sessions, last 30 minutes (${rest.length})`,
-        rest,
-        'No other session was active.',
-      ),
-    )
-  }
-  if (agents.length > 0) {
-    parts.push(section(`Subagents of this session (${agents.length})`, agents, ''))
-  }
+  return `${shown(nameOf(status), MAX_TEXT)}${queued > 0 ? ` (${queuedLabel(queued)})` : ''}`
+}
 
-  return parts.map(lines => lines.join('\n')).join('\n\n')
+/** The master above this session, if it has one: a sub-session that started others stands in the middle itself. */
+function masterAbove({ me, center, others }: Group): LiveStatus | undefined {
+  if (me.role === 'sub') return center ?? undefined
+
+  return others.find(one => one.appId !== '' && one.appId === center?.startedIn)
+}
+
+/** The whole group, as /subs replies it. It counts the sessions the diagram counts. */
+export function summaryText(group: Group): string {
+  const { me, others } = group
+  const master = masterAbove(group)
+  const count = (state: LiveState) => others.filter(one => one.state === state).length
+  const counts = ORDER.filter(state => count(state) > 0).map(state => `${count(state)} ${state}`)
+  const nobody = me.role === 'none' ? 'No other session was active in the last 30 minutes.' : 'No sub-sessions yet.'
+  const total = `${others.length} ${others.length === 1 ? 'session' : 'sessions'}: ${counts.join(', ')}`
+
+  const rest = others.filter(one => one !== master)
+  const busy = [
+    ...(master ? [lineOf(MASTER_MARK, master)] : []),
+    ...ORDER.filter(state => state !== 'idle').flatMap(state =>
+      rest.filter(one => one.state === state).map(one => lineOf(MARK[state], one)),
+    ),
+  ]
+  const idle = rest.filter(one => one.state === 'idle').map(idleName)
+
+  return [
+    others.length === 0 ? nobody : total,
+    ...(busy.length > 0 ? [block(busy)] : []),
+    ...(idle.length > 0 ? [`Idle: ${idle.join(', ')}`] : []),
+  ].join('\n\n')
+}
+
+/** One session, as the pane's details show it: what is not known is left out. */
+export function detailText(status: LiveStatus, now: number): string {
+  const current = settle(status, now)
+  const { role, state, why, cwd, finished, files, agents, context } = current
+  const isOver = state === 'idle'
+  const { done, total } = progressOf(current.steps, isOver)
+  // The state's text would say the queue alone.
+  const said = why === null && queuedIn(current) > 0 ? state : lowerFirst(stateText(current))
+  const line = (text: string) => shown(text, MAX_LINE)
+  const whole = (text: string) => escaped(flat(text))
+
+  const sections = [
+    [
+      `${role === 'master' ? MASTER_MARK : MARK[state]} ${line(nameOf(current))}: ${said}${queuedPart(current)}`,
+      ...(cwd === '' ? [] : [`Folder: ${whole(fitPath(cwd.replace(/\\/g, '/'), MAX_PATH))}`]),
+    ],
+    [
+      total > 0 ? `Tasks: ${done} of ${total} done` : 'No task list yet',
+      ...stepsOf(current.steps, isOver).map(step => `${STEP_MARK[step.status]} ${line(step.content)}`),
+      ...(finished.length > 0 ? [whole(earlierText(finished))] : []),
+    ],
+    files.length === 0
+      ? []
+      : [
+          `Files: in ${whole(foldersOf(files, cwd).join(', '))}`,
+          ...files.map(one => `• ${whole(`${one.action} ${fitPath(one.path, MAX_PATH)}`)}`),
+        ],
+    agents.length === 0
+      ? []
+      : ['Subagents:', ...agents.map(one => `• ${line(one.title)}: ${whole(lowerFirst(agentText(one)))}`)],
+    context === null ? [] : [`Context: ${contextText(context)}`],
+  ]
+
+  return sections
+    .filter(lines => lines.length > 0)
+    .map(block)
+    .join('\n\n')
+}
+
+/** The sessions of a name, in any case: a whole name goes before a part of one. */
+export function findByName({ center, others }: Group, query: string): LiveStatus[] {
+  const wanted = flat(query).toLowerCase()
+  const all = center ? [center, ...others] : others
+  const named = (is: (name: string) => boolean) => all.filter(one => is(nameOf(one).toLowerCase()))
+  const exact = named(name => name === wanted)
+
+  return exact.length > 0 ? exact : named(name => name.includes(wanted))
+}
+
+/** What /subs replies to a name. */
+export function namedText(group: Group, query: string, now: number): string {
+  const found = findByName(group, query)
+  const [only] = found
+  const asked = shown(query, MAX_LINE)
+  if (only === undefined) return `No session called "${asked}" in this group.`
+  if (found.length === 1) return detailText(only, now)
+
+  return `${found.length} sessions match "${asked}": ${found.map(one => shown(nameOf(one), MAX_LINE)).join(', ')}`
 }

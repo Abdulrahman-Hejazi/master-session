@@ -18,7 +18,7 @@ export const MAX_FINISHED = 15
 
 type Args = Record<string, unknown>
 
-const isPlanTool = (tool: string) =>
+export const isPlanTool = (tool: string) =>
   tool === 'TodoWrite' || tool.endsWith('__update_plan')
 
 /** The file a tool call touches, if it touches one. */
@@ -267,21 +267,31 @@ export function foldersOf(files: Touch[], cwd: string): string[] {
 const GROUP = /side-session-notes[\\/]+(local_[0-9a-f-]{36})/g
 const SUB_BRIEF =
   /Shared notes folder for this group of sessions[^\n]*?side-session-notes[\\/]+(local_[0-9a-f-]{36})/
-// A session whose first prompt was another session's message: the sender's
-// id, which is also the name of the notes folder of the group it starts.
+// A session that another session's message started: the sender's id, which is
+// also the name of the notes folder of the group it starts.
 const STARTED_BY = /^\s*(?:Another Claude session sent a message:\s*)?<cross-session-message from="(local_[0-9a-f-]{36})"/
+const IS_MESSAGE = /^\s*(?:Another Claude session sent a message:\s*)?<cross-session-message\s/
+
+/**
+ * Only the first prompts can name a group: a session that later quotes a brief
+ * (reading another session's transcript) is not a sub-session for it.
+ */
+export const HEAD_PROMPTS = 3
 
 /**
  * The group a sub-session belongs to, read from its first messages: the
  * app starts each sub-session with a brief naming the group's notes folder.
  * Null for a session nobody started (a master, or any other session).
+ *
+ * Another session's message counts only as what started the session: nothing
+ * comes before it, and the conversation is the session's first (`isFirst`).
+ * Any other is a report or a question, whatever it quotes.
  */
-export function groupOfHead(head: string): string | null {
-  // Only the first prompts count: a session that later quotes a brief
-  // (reading another session's transcript) is not a sub-session for it.
+export function groupOfHead(head: string, isFirst = true): string | null {
   let prompts = 0
+  let isOpening = isFirst
   for (const line of head.split('\n')) {
-    if (prompts >= 3) break
+    if (prompts >= HEAD_PROMPTS) break
     if (!line.startsWith('{')) continue
     let row: Args
     try {
@@ -289,9 +299,13 @@ export function groupOfHead(head: string): string | null {
     } catch {
       continue
     }
+    if (row.type !== 'user' && row.type !== 'assistant') continue
+    const mayBeMessage = isOpening
+    isOpening = false
     const content = (row.message as { content?: unknown } | undefined)?.content
     if (row.type !== 'user' || typeof content !== 'string') continue
     prompts += 1
+    if (IS_MESSAGE.test(content) && !mayBeMessage) continue
     const match = SUB_BRIEF.exec(content) ?? STARTED_BY.exec(content)
     if (match?.[1]) return match[1]
   }

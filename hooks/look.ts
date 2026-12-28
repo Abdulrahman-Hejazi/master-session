@@ -1,6 +1,7 @@
 // How the pane reads a session's state at a glance: one word, one colour,
 // and the order rows are listed in. Pure, so the tests can hold it.
-import type { WorkView } from '../types'
+import type { LiveAgent, LiveStatus, StepStatus, WorkView } from '../types'
+import { firstLine } from './parse'
 
 export type State = 'working' | 'waiting' | 'quiet' | 'done' | 'failed'
 
@@ -72,3 +73,45 @@ export function overview(views: readonly WorkView[]): string {
 
   return parts.join(' · ')
 }
+
+// ---------- one session's details, in the pane and as text ----------
+
+export const STEP_MARK: Record<StepStatus, string> = { completed: '✓', in_progress: '▸', pending: '○' }
+
+/** Steps finished earlier that are named. */
+const MAX_EARLIER = 5
+
+const tokens = (count: number) =>
+  count < 1_000 ? `${count}` : count < 1_000_000 ? `${Math.round(count / 1_000)}k` : `${+(count / 1_000_000).toFixed(1)}M`
+
+const AGENT_WORD: Record<string, string> = {
+  pending: 'Waiting to start',
+  running: 'Working',
+  completed: 'Done',
+  failed: 'Failed',
+  killed: 'Stopped',
+}
+export const agentText = ({ status, done, total }: LiveAgent) =>
+  `${AGENT_WORD[status] ?? status}${total > 0 ? `, ${done}/${total}` : ''}`
+
+/** "Done earlier: a, b and 3 more". */
+export function earlierText(finished: string[]): string {
+  const more = finished.length - MAX_EARLIER
+  const named = finished.slice(0, MAX_EARLIER).map(one => firstLine(one, 60)).join(', ')
+
+  return `Done earlier: ${named}${more > 0 ? ` and ${more} more` : ''}`
+}
+
+/** A row's room for a path in `columns`: a longer one loses its start, at a folder where it can. */
+export function fitPath(path: string, columns: number): string {
+  const letters = [...path]
+  if (letters.length <= columns) return path
+  const tail = letters.slice(1 - Math.max(2, columns)).join('')
+  const folder = tail.indexOf('/')
+
+  return `…${folder === -1 ? tail : tail.slice(folder)}`
+}
+
+/** "59% full, 118k of 200k tokens" */
+export const contextText = ({ percent, tokens: used, window }: NonNullable<LiveStatus['context']>) =>
+  `${percent}% full, ${tokens(used)} of ${tokens(window)} tokens`

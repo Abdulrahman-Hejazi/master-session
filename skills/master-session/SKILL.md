@@ -166,14 +166,17 @@ meant, or the ask itself is unclear.
 
 ## 7. The group pane (master-session plugin)
 
-The plugin keeps a pane open in the master and in every sub-session it started: each
-session's state, how many messages are queued for it, its task list with each step marked done or not, the steps it finished
-earlier, and the folders and files it is touching.
-The user can check the group from anywhere with `/subs` (or `/sub-sessions`): the same
-summary as text, which works from the mobile app (it shows no panes), and it reopens the pane.
+The plugin opens a pane for the user in the master and in every sub-session it started. In the
+desktop app it is a live diagram of the group: each session's state (working, waiting for the user
+and why, idle), its steps done and the messages between sessions. A click on a session shows its
+task list, files, subagents and context use.
+The user can check the group from anywhere with `/subs` (or `/sub-sessions`), a short text summary
+that also works from the mobile app (it shows no panes), or `/subs <name>` for one session.
+`/subs off` turns the pane off in every session, `/subs on` turns it back on.
 
 - A sub-session's progress is only as good as its task list, which is why every brief asks
   for one (section 5).
 - The pane is for the user, not evidence that work is done: section 6 still applies.
-- Only sessions this master started appear. Existing sessions you route to don't.
-  Archived sessions, and sessions quiet for 24 hours, drop off.
+- The sessions this master started appear. An existing session you route to normally doesn't.
+  Archived sessions, and sub-sessions quiet for more than 24 hours, drop off; at most 12 show
+  around the master.

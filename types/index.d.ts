@@ -38,6 +38,59 @@ export type AgentWork = { files: Touch[]; plan: PlanStep[] }
 /** This session's own part: its role and the groups (notes-folder ids) it is in. */
 export type Me = { role: Role; groups: string[] }
 
+/** What a session is doing, as its status record says. */
+export type LiveState = 'working' | 'waiting' | 'idle'
+
+/** Why a waiting session needs the user. */
+export type WaitReason = 'approval' | 'question' | 'error' | 'steps'
+
+export type LiveAgent = { id: string; title: string; status: string; done: number; total: number }
+
+/** peer: the other session's app id (`local_…`), or '' when unknown. */
+export type LiveMessage = {
+  id: string
+  direction: 'sent' | 'received'
+  peer: string
+  at: number
+  takenAt?: number
+}
+
+/** The status record a session publishes: no message text, no file contents. */
+export type LiveStatus = {
+  v: 1
+  id: string
+  appId: string
+  role: Role
+  groups: string[]
+  /** The group its brief named, or null when nobody started it. Left out when not known, and by an earlier version. */
+  startedIn?: string | null
+  startedTitles: string[]
+  title: string
+  cwd: string
+  state: LiveState
+  why: WaitReason | null
+  steps: PlanStep[]
+  finished: string[]
+  files: Touch[]
+  agents: LiveAgent[]
+  messages: LiveMessage[]
+  context: { tokens: number; window: number; percent: number } | null
+  tookMs: number | null
+  at: number
+}
+
+/** Messages on their way: `from` and `to` are session ids (`LiveStatus.id`), `at` is when they set off, in ms. */
+export type Dot = { from: string; to: string; count: number; at: number }
+
+/**
+ * `center` is null while no master is known, or when it is archived, and outside
+ * any group. `ownId` is this session's id among them, left out when it is not there.
+ */
+export type Group = { me: Me; ownId?: string; center: LiveStatus | null; others: LiveStatus[]; dots: Dot[] }
+
+/** The pane's pulse: what the person set, and whether their system asks for less motion. */
+export type Motion = { isOn: boolean; isReduced: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
     'master-session': {
@@ -45,6 +98,15 @@ declare module 'claude-code' {
       agents: Shaped<WorkView[]>
       agentWork: Shaped<Record<string, AgentWork>>
       me: Shaped<Me>
+      /** What the diagram draws; null until it is first read, and while nobody follows it. */
+      group: Shaped<Group | null>
+      /** The session whose details the pane shows: its app id, which a /clear keeps, or without one its own. */
+      opened: Shaped<string | null>
+      /** The session the app would not open, named as in `opened`. */
+      refused: Shaped<string | null>
+      motion: Shaped<Motion>
+      /** How many drawings took another's place: each asks for a redraw. */
+      swaps: Shaped<number>
     }
   }
 }

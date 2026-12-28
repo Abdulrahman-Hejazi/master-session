@@ -16,19 +16,10 @@
 //                that started sub-sessions (its transcript holds start_session)
 // A master's groups are the notes folders its transcript mentions.
 import { atom, read, update } from 'claude-code'
-import type { AgentInfo, EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentWork, Role, StepStatus, WorkView } from '../types'
-import {
-  addTouch,
-  applyPlan,
-  firstLine,
-  foldersOf,
-  progressOf,
-  stepsOf,
-  shortPath,
-  touchOf,
-} from './parse'
+import type { AgentWork, Me, Role } from '../types'
+import { addTouch, applyPlan, touchOf } from './parse'
 import {
   REGISTER_CMD,
   SHELL_TOOLS,
@@ -39,19 +30,21 @@ import {
   toolVerdict,
   type Folders,
 } from './guard'
-import { configDir, knownSiblings, readSessions } from './sessions'
-import { STATE_COLOR, byAttention, overview, queuedLabel, stateLabel, stateOf } from './look'
-import { summaryText } from './summary'
+import { drawnViews, followDiagram, forgetDetails, hookPane, isDiagramFollowed, leaveDiagram } from './pane'
+import { checksBegun, hookPublisher, roleChanged, startPublishing } from './publish'
+import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
+import { readSettings } from './settings'
+import { answerSubs } from './subs'
+import { PANE, whileShown } from './watch'
 
-const PANE = 'sub-sessions'
 /** The group summary's commands: the short name first, the original kept as an alias. */
 const SUMMARY_COMMANDS = ['subs', 'sub-sessions'] as const
-/** A finished subagent stays listed this long. */
-const AGENT_KEEP_MS = 15 * 60_000
+/** How often the pane's list is read while the pane is shown. */
 const REFRESH_MS = 30_000
 
 // Change a tag when that value's fields change: it declines what an
-// earlier version stored, which outlives a reload.
+// earlier version stored, which outlives a reload. pane.tsx declares the
+// first two and `me` as well: each file has to spell out what it reads.
 const sessions = atom({ plugin: 'master-session', key: 'sessions' } as const, [], {
   shape: 'sessions-4',
 })
@@ -65,71 +58,154 @@ const me = atom({ plugin: 'master-session', key: 'me' } as const, { role: 'none'
   shape: 'me-1',
 })
 
-const STEP_MARK: Record<StepStatus, string> = { completed: '✓', in_progress: '▸', pending: '○' }
-
-let isRefreshing = false
 let openedFor: Role = 'none'
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
-function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
-  const isFinished = ['completed', 'failed', 'killed'].includes(agent.status)
-  const progress = progressOf(work?.plan ?? [], isFinished)
-  const files = work?.files ?? []
-
-  return {
-    id: agent.id,
-    kind: 'agent',
-    role: 'none',
-    title: agent.description || agent.name || agent.type,
-    cwd: agent.cwd,
-    status: agent.status,
-    isActive: agent.status === 'running',
-    ...progress,
-    percent: progress.percent ?? (agent.status === 'completed' ? 1 : null),
-    current: progress.current || firstLine(agent.label),
-    steps: stepsOf(work?.plan ?? [], isFinished),
-    finished: [],
-    folders: foldersOf(files, agent.cwd),
-    files: files.map(one => ({ ...one, path: shortPath(one.path, agent.cwd) })),
-    queued: 0,
-  }
-}
-
-async function readAgents($: EngineInterface, now: number): Promise<WorkView[]> {
-  const list = await $.agent.list().catch(() => [] as AgentInfo[])
-  const work = await read($, agentWork)
-
-  return list
-    .filter(agent => {
-      const isOver = ['completed', 'failed', 'killed'].includes(agent.status)
-      return !isOver || now - agent.startTime < AGENT_KEEP_MS
-    })
-    .sort((a, b) => b.startTime - a.startTime)
-    .map(agent => agentView(agent, work[agent.id]))
-}
-
 const titleFor = (role: Role) =>
   role === 'master' ? 'Sub-sessions' : role === 'sub' ? 'Session group' : 'Sessions'
 
-async function refresh($: EngineInterface) {
-  if (isRefreshing) return
-  isRefreshing = true
-  try {
-    const now = await $.clock.now()
-    const found = await readSessions($, now)
+// ---------- the pane's list, and who this session is ----------
+
+let refreshing: Promise<void> | undefined
+let refreshedAt = -Infinity
+/** `me` as decided last. Within one event `read` keeps answering with what stood at first. */
+let lastMe: Me | undefined
+
+const whoIsThis = async ($: EngineInterface): Promise<Me> => lastMe ?? (await read($, me))
+
+/** Writes who this session is, and answers whether its role changed. */
+async function writeMe($: EngineInterface, now: Me): Promise<boolean> {
+  const decided = lastMe
+  lastMe = now
+  const before = [await read($, me), ...(decided === undefined ? [] : [decided])]
+  // What was decided meanwhile stands, whichever write lands last.
+  if (before.some(was => !same(was, now))) await update($, me, () => lastMe ?? now)
+
+  return before.some(was => was.role !== now.role)
+}
+
+const isPaneOn = async ($: EngineInterface) => (await readSettings($)).pane
+
+/** Reads what the pane's list shows. Who asks while it is being read waits for that. */
+function refresh($: EngineInterface): Promise<void> {
+  refreshing ??= readList($).finally(() => {
+    refreshing = undefined
+  })
+
+  return refreshing
+}
+
+async function readList($: EngineInterface) {
+  const now = await $.clock.now()
+  refreshedAt = now
+  const checksBefore = checksBegun()
+  // A role check that began meanwhile knows better, however far this is.
+  const isOvertaken = () => checksBegun() !== checksBefore
+  const found = await readSessions($, now)
+  const was = await whoIsThis($)
+  // Right after a /clear the disk does not know this conversation yet, so it
+  // names no group: only the role check takes a session out of one.
+  if (!isOvertaken() && (found.me.role !== 'none' || was.role === 'none')) {
     if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
-    if (!same(await read($, me), found.me)) await update($, me, () => found.me)
-    const nextAgents = await readAgents($, now)
-    if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
-    // The pane opens by itself in a master and in a sub-session, once each.
-    if (found.me.role !== 'none' && openedFor !== found.me.role) {
-      openedFor = found.me.role
-      void $.ui.open({ id: PANE, title: titleFor(found.me.role) })
-    }
-  } finally {
-    isRefreshing = false
+    if (!isOvertaken()) await writeMe($, found.me)
   }
+  const nextAgents = await readAgents($, now)
+  if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
+  // Read again at the next look.
+  if (isOvertaken()) refreshedAt = -Infinity
+  else await openOnce($, found.me.role, isOvertaken)
+}
+
+let list: { stop: () => void } | undefined
+
+/** Keeps the list fresh while the pane is shown, once, until it is closed or `leaveList`. */
+function followList($: EngineInterface) {
+  list ??= whileShown(
+    $,
+    async () => {
+      if ((await $.clock.now()) - refreshedAt >= REFRESH_MS) await refresh($)
+    },
+    () => {
+      leaveList()
+      forgetDetails($)
+    },
+    isShown => lookedAt($, isShown),
+  )
+}
+
+function leaveList() {
+  list?.stop()
+  list = undefined
+}
+
+/**
+ * The list and the diagram are each followed while an attached surface draws
+ * them. Every look at an open pane chooses again; a closed one has no follower.
+ * Off screen all stays as it is, so the pane is the same when the person returns.
+ */
+async function chooseFollowers($: EngineInterface) {
+  const views = await drawnViews($)
+  if (views === null || (list === undefined && !isDiagramFollowed())) return
+  const { isDiagram, isList } = views
+  if (isDiagram) followDiagram($, isShown => lookedAt($, isShown))
+  else leaveDiagram($)
+  if (isList) followList($)
+  else leaveList()
+}
+
+/** At each look at an open pane. One that is not shown asks for no setting: it closes once it is shown. */
+async function lookedAt($: EngineInterface, isShown: boolean) {
+  if (isShown && !(await isPaneOn($))) return closePane($)
+  await chooseFollowers($)
+}
+
+/** The pane was turned off. If closing fails its followers stay, and the next look tries again. */
+async function closePane($: EngineInterface) {
+  await $.ui.close({ id: PANE })
+  leaveList()
+  leaveDiagram($)
+  forgetDetails($)
+}
+
+/** All following starts here: the first look finds out whether the pane is open, and which view is drawn. */
+function followPane($: EngineInterface) {
+  leaveList()
+  followList($)
+}
+
+function openPane($: EngineInterface, role: Role) {
+  openedFor = role
+  $.ui
+    .open({ id: PANE, title: titleFor(role) })
+    .then(() => followPane($))
+    .catch(() => undefined)
+}
+
+const isToOpen = (role: Role) => role !== 'none' && openedFor !== role
+
+/** The pane opens by itself in a master and in a sub-session, once each, unless it is off or the role is old. */
+async function openOnce($: EngineInterface, role: Role, isOvertaken: () => boolean) {
+  if ((await isPaneOn($)) && !isOvertaken() && isToOpen(role)) openPane($, role)
+}
+
+/** After each check of this session's role: the pane, and the note to the model, go by it. */
+async function roleChecked($: EngineInterface, now: Me, check: number) {
+  if (await writeMe($, now)) {
+    // A pane that is shown reads its list again at its next look.
+    refreshedAt = -Infinity
+    await chooseFollowers($)
+  }
+  // It opens with its list read.
+  if (isToOpen(now.role) && (await isPaneOn($))) await refresh($).catch(() => undefined)
+  await openOnce($, now.role, () => checksBegun() !== check)
+}
+
+/** The person asks for the pane: it opens with its list read, unless it was turned off meanwhile. */
+async function showPane($: EngineInterface) {
+  await refresh($).catch(() => undefined)
+  const { role } = await whoIsThis($)
+  if (await isPaneOn($)) openPane($, role)
 }
 
 // ---------- the guard: registry and folders ----------
@@ -147,7 +223,10 @@ async function readRegistry($: EngineInterface) {
 async function isRegistered($: EngineInterface): Promise<boolean> {
   const [id, { entries }] = await Promise.all([$.session.id(), readRegistry($)])
 
-  return entries.has(id) || knownSiblings(id).some(one => entries.has(one))
+  if (entries.has(id)) return true
+  if (entries.size === 0) return false
+
+  return (await knownSiblings($, id)).some(one => entries.has(one))
 }
 
 /** Keeps a master in use registered: its date is renewed once a day, so the
@@ -157,7 +236,7 @@ async function renewIfStale($: EngineInterface) {
   const [id, registry] = await Promise.all([$.session.id(), readRegistry($)])
   const day = registry.entries.get(id)
   if (day === registry.today || !isSessionId(id)) return
-  if (day === undefined && !knownSiblings(id).some(one => registry.entries.has(one))) return
+  if (day === undefined && !(await knownSiblings($, id)).some(one => registry.entries.has(one))) return
   registry.entries.set(id, registry.today)
   await $.fs.write(registry.path, formatRegistry(registry.entries))
 }
@@ -169,9 +248,9 @@ async function setMaster($: EngineInterface, isMaster: boolean) {
   if (!isSessionId(id)) return
   const registry = await readRegistry($)
   if (isMaster) registry.entries.set(id, registry.today)
-  else if (![id, ...knownSiblings(id)].map(one => registry.entries.delete(one)).some(Boolean)) return
+  else if (![id, ...(await knownSiblings($, id))].map(one => registry.entries.delete(one)).some(Boolean)) return
   await $.fs.write(registry.path, formatRegistry(registry.entries))
-  void refresh($).catch(() => undefined)
+  roleChanged($)
 }
 
 async function guardFolders($: EngineInterface): Promise<Folders> {
@@ -225,33 +304,31 @@ export const register: Register = on => {
         name,
         description:
           name === 'subs'
-            ? 'Show what your master-session group is working on (also as text, for mobile)'
+            ? 'Show what your master-session group is working on, or one session by name; off and on turn the pane off and on'
             : 'Same as /subs: what your master-session group is working on',
+        argumentHint: '[name | off | on]',
         // Answers while the session is busy too: a check from the phone mid-turn.
         immediate: true,
       })
     }
-    void refresh($).catch(() => undefined)
-    $.clock.every(REFRESH_MS, () => {
-      void refresh($).catch(() => undefined)
-    })
+    startPublishing($, (now, check) => void roleChecked($, now, check).catch(() => undefined))
+    // After a reload, a pane that stayed open.
+    followPane($)
 
     return next(e)
   })
 
   // /subs (and its longer name /sub-sessions) opens the pane where a surface
   // places one, and always answers the group as text: the mobile app (Remote
-  // Control) draws no panes, but shows this. (/status can't be used: the
+  // Control) draws no panes, but shows this. With a name it tells of that session,
+  // with `off` or `on` it turns the pane off or on. (/status can't be used: the
   // desktop app handles it itself and never passes it to Claude Code.)
   for (const command of SUMMARY_COMMANDS) {
-    on('command.run', { command }, async $ => {
-      await refresh($).catch(() => undefined)
-      const { role } = await read($, me)
-      void $.ui.open({ id: PANE, title: titleFor(role) }).catch(() => undefined)
-      const text = summaryText(role, await read($, sessions), await read($, agents))
+    // For the person alone: the model's context stays as it was.
+    on('command.run', { command }, async ($, e) => {
+      const pane = { show: () => showPane($), close: () => closePane($) }
 
-      // For the person alone: the model's context stays as it was.
-      return { text, isTextDisplayOnly: true }
+      return { text: await answerSubs($, e.args, pane), isTextDisplayOnly: true }
     })
   }
 
@@ -352,112 +429,9 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The pane: a list to scan, not a wall of cards. One line on top says how the
-  // group is doing; each row leads with its name and state, then its progress,
-  // what it is doing now, and where. Colour marks state only.
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const table = $.ui.resolve(e)
-    const { Box, Text } = table
-    // Not every host's table carries Progress yet: a text bar stands in.
-    const Progress = (table as Partial<typeof table>).Progress
-    const sessionList = await read($, sessions)
-    const agentList = await read($, agents)
-    const { role } = await read($, me)
-    const barWidth = Math.max(8, Math.min(24, (e.viewport?.columns ?? 40) - 20))
+  // This session's status file. Its tool.call hook stands beneath the guard
+  // above, so a call the guard refuses is never counted.
+  hookPublisher(on)
 
-    const bar = (view: WorkView, percent: number) => {
-      const steps = view.total > 0 ? `${view.done}/${view.total}` : `${Math.round(percent * 100)}%`
-      if (Progress) return <Progress label={`${view.title} progress`} value={percent} valueText={steps} />
-      const filled = Math.round(percent * barWidth)
-
-      return (
-        <Text>
-          <Text color={STATE_COLOR[stateOf(view)] === 'subtle' ? 'subtle' : 'success'}>{'━'.repeat(filled)}</Text>
-          <Text dimColor>{`${'─'.repeat(barWidth - filled)} ${steps}`}</Text>
-        </Text>
-      )
-    }
-
-    const row = (view: WorkView) => {
-      const state = stateOf(view)
-      const isSettled = state === 'done' || state === 'quiet'
-      const latest = view.files[0]
-
-      return (
-        <Box key={view.id} flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between" gap={1}>
-            <Text bold={!isSettled} dimColor={isSettled} wrap="truncate-end">{view.title}</Text>
-            <Text>
-              {view.queued > 0 && <Text color="warning">{`${queuedLabel(view.queued)} · `}</Text>}
-              <Text color={STATE_COLOR[state]}>{stateLabel(view)}</Text>
-            </Text>
-          </Box>
-          <Box flexDirection="column" paddingLeft={2}>
-            {view.percent !== null && bar(view, view.percent)}
-            {view.steps.map((step, i) => (
-              <Text
-                key={`step-${i}`}
-                bold={step.status === 'in_progress' && !isSettled}
-                dimColor={step.status === 'pending' || isSettled}
-                wrap="truncate-end"
-              >
-                <Text color={step.status === 'completed' ? 'success' : undefined}>{STEP_MARK[step.status]}</Text>
-                {` ${firstLine(step.content, 140)}`}
-              </Text>
-            ))}
-            {view.steps.length === 0 && view.current !== '' && (
-              <Text dimColor={isSettled} wrap="wrap">{firstLine(view.current, 140)}</Text>
-            )}
-            {view.finished.length > 0 && (
-              <Text dimColor wrap="truncate-end">
-                {`Done earlier · ${view.finished.length}: ${view.finished.slice(0, 2).map(one => firstLine(one, 60)).join(' · ')}`}
-              </Text>
-            )}
-            {view.percent === null && view.current === '' && <Text dimColor>No task list yet</Text>}
-            {view.folders.length > 0 && (
-              <Text dimColor wrap="truncate-end">{`in ${view.folders.join(', ')}`}</Text>
-            )}
-            {!isSettled && latest !== undefined && (
-              <Text dimColor wrap="truncate-start">{`${latest.action} ${latest.path}`}</Text>
-            )}
-          </Box>
-        </Box>
-      )
-    }
-
-    const section = (heading: string, views: WorkView[], empty?: string) => (
-      <Box flexDirection="column" gap={1}>
-        <Box flexDirection="row" justifyContent="space-between" gap={1}>
-          <Text bold>{heading}</Text>
-          {views.length > 1 && <Text dimColor wrap="truncate-start">{overview(views)}</Text>}
-        </Box>
-        {views.length === 0 && empty !== undefined && <Text dimColor wrap="wrap">{empty}</Text>}
-        {byAttention(views).map(row)}
-      </Box>
-    )
-
-    const masters = sessionList.filter(view => view.role === 'master')
-    const rest = role === 'none' ? sessionList : sessionList.filter(view => view.role !== 'master')
-
-    return (
-      <Box flexDirection="column" gap={1}>
-        {role === 'sub' &&
-          section('Master', masters, 'Not found yet. It shows once the master writes to its transcript.')}
-        {role === 'master' &&
-          section(
-            `Sub-sessions · ${rest.length}`,
-            rest,
-            'None yet. Sessions you start from here show up with their task-list progress.',
-          )}
-        {role === 'sub' && section(`Other sub-sessions · ${rest.length}`, rest, 'No other sub-sessions in this group.')}
-        {role === 'none' &&
-          section(
-            `Active in the last 30 minutes · ${rest.length}`,
-            rest,
-            'No other session was active. Register a master with /master-session:master-session to follow a group here.',
-          )}
-        {agentList.length > 0 && section(`Subagents · ${agentList.length}`, agentList)}
-      </Box>
-    )
-  })
+  hookPane(on)
 }
