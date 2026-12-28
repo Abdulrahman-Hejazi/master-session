@@ -93,6 +93,32 @@ export type LiveStatus = {
   at: number
 }
 
+/** One agent of the master agent mode, from its first brief on. */
+export type Member = {
+  id: string
+  type: AgentType
+  /** The Agent call's description. */
+  task: string
+  /** The name SendMessage knows it by, or ''. */
+  address: string
+  /** Where its brief sends it, and the handover file it names: both absolute. */
+  folder: string
+  report: string
+  state: 'working' | 'idle' | 'failed'
+  /** It can't be given more work. After a /clear also one that is still at work. */
+  isGone: boolean
+  /** It ended without its handover file. */
+  isMissing: boolean
+  /** How often it was held for that file, in this piece of work. */
+  reminders: number
+  startedAt: number
+  endedAt: number | null
+  /** How full its memory was when it ended last. */
+  context: LiveStatus['context']
+  /** As the master sees them: a brief is sent, a report received. `peer` is `agent_<id>`. */
+  messages: LiveMessage[]
+}
+
 /** Messages on their way: `from` and `to` are session ids (`LiveStatus.id`), `at` is when they set off, in ms. */
 export type Dot = { from: string; to: string; count: number; at: number }
 
@@ -118,6 +144,8 @@ declare module 'claude-code' {
       opened: Shaped<string | null>
       /** The session the app would not open, named as in `opened`. */
       refused: Shaped<string | null>
+      /** The master agent mode's agents, in the order they started. */
+      crew: Shaped<Member[]>
       motion: Shaped<Motion>
       /** How many drawings took another's place: each asks for a redraw. */
       swaps: Shaped<number>
