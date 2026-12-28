@@ -13,10 +13,14 @@ export type CrewMode = AgentMode | 'ask'
 type Entry = { day: string; mode: CrewMode }
 
 const MODES: readonly string[] = ['keep', 'task', 'ask'] satisfies CrewMode[]
-const QUESTION = 'How should agents work in this session?'
-const CHOICES: readonly { mode: AgentMode; label: string; description: string }[] = [
-  { mode: 'keep', label: 'Keep them', description: 'Each agent stays and remembers its work until the session ends' },
-  { mode: 'task', label: 'Per task', description: 'Each agent does one task, writes its file and is gone' },
+/** The box takes labels alone, so the question says what they mean. */
+const QUESTION =
+  'How should agents work in this session? ' +
+  'Keep them: each agent stays and remembers its work until the session ends. ' +
+  'Per task: each agent does one task, writes its file and is gone.'
+const CHOICES: readonly { mode: AgentMode; label: string }[] = [
+  { mode: 'keep', label: 'Keep them' },
+  { mode: 'task', label: 'Per task' },
 ]
 
 // ---------- the list ----------
@@ -104,32 +108,18 @@ export function readChoice(answer: string): AgentMode | null {
   return CHOICES.find(({ label }) => label === answer.trim())?.mode ?? null
 }
 
-type BoxResult = { answers?: Record<string, unknown>; afkTimeoutMs?: number; followUp?: boolean }
-
-/** What the user picked or typed in the box; '' when it was refused, failed, closed by itself
- *  (`afkTimeoutMs`), was left without an answer, or they asked for other questions (`followUp`). */
-function answerIn(outcome: { result?: unknown; isError?: boolean }): string {
-  if (outcome.isError) return ''
-  const { answers, afkTimeoutMs, followUp } = (outcome.result ?? {}) as BoxResult
-  if (afkTimeoutMs !== undefined || followUp) return ''
-  const answer = answers?.[QUESTION]
-
-  return typeof answer === 'string' ? answer : ''
-}
-
 /** Asks the user how agents work here and saves the choice. Null, with nothing
  *  saved, when they chose neither, or when the mode is off by the time they
  *  answer. Rejects before asking when the list can't be read, and after it when
  *  the choice can't be saved. */
 export async function askMode($: EngineInterface): Promise<AgentMode | null> {
   const current = await crewMode($)
-  const options = CHOICES.map(({ mode, label, description }) => ({
-    label,
-    description: mode === current ? `${description} (on now)` : description,
-  }))
-  const answer = await $.tool
-    .call({ tool: 'AskUserQuestion', questions: [{ question: QUESTION, header: 'Agents', multiSelect: false, options }] })
-    .then(answerIn, () => '')
+  const chosen = CHOICES.find(({ mode }) => mode === current)
+  const question = chosen ? `${QUESTION} Now: ${chosen.label}.` : QUESTION
+  // It rejects when the user dismisses the box, and when there is nobody to ask.
+  const answer = await $.ui
+    .ask(question, { options: CHOICES.map(({ label }) => label), header: 'Agents' })
+    .catch(() => '')
   const choice = readChoice(answer)
   if (!choice || !(await crewMode($))) return null
   await setCrewMode($, choice)

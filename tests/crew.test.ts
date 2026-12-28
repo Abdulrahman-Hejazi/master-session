@@ -99,11 +99,12 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
           return at.agents
         },
       },
-      tool: {
-        call: async () => {
+      ui: {
+        ask: async () => {
           at.boxes += 1
           await clock.sleep(1)
-          return { result: { answers: at.pick ? { 'How should agents work in this session?': at.pick } : {} } }
+          if (!at.pick) throw new Error('no answer (the dialog was dismissed)')
+          return at.pick
         },
       },
     } as unknown as EngineInterface

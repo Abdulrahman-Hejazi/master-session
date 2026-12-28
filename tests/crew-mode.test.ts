@@ -1,4 +1,4 @@
-import type { EngineInterface } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
@@ -14,7 +14,10 @@ import {
 import { HOUR, fakeDisk, record, slashes, type On } from './world'
 
 const DAY = 24 * HOUR
-const QUESTION = 'How should agents work in this session?'
+const QUESTION =
+  'How should agents work in this session? ' +
+  'Keep them: each agent stays and remembers its work until the session ends. ' +
+  'Per task: each agent does one task, writes its file and is gone.'
 const OTHER = 'zebra-session'
 
 let hosts = 0
@@ -52,11 +55,13 @@ function host(on: On) {
     writeError: '',
     /** What the engine says to whether the list exists. */
     exists: async (): Promise<boolean> => disk.files.has(list),
-    /** Every call of a tool. */
-    asked: [] as unknown[],
-    /** What the box does, given what the user picks or types. */
-    answer: (async () => ({ deny: 'no answer set' })) as () => Promise<unknown>,
-    pick: (text: string) => void (at.answer = async () => ({ result: { questions: [], answers: { [QUESTION]: text } } })),
+    /** What each box was asked with. */
+    asked: [] as unknown[][],
+    /** What the user picks or types in the box; until it is set, they dismiss it. */
+    answer: async (): Promise<string> => {
+      throw new Error('no answer (the dialog was dismissed)')
+    },
+    pick: (text: string) => void (at.answer = async () => text),
   }
   const $ = {
     clock: { now: async () => clock.now() },
@@ -75,9 +80,9 @@ function host(on: On) {
         disk.put(slashes(path), text)
       },
     },
-    tool: {
-      call: async (input: unknown) => {
-        at.asked.push(input)
+    ui: {
+      ask: async (...args: unknown[]) => {
+        at.asked.push(args)
         return at.answer()
       },
     },
@@ -260,22 +265,7 @@ test('a session that is not on the list is not added by renewing', async (_, on)
 
 // ---------- the box ----------
 
-const KEEP = 'Each agent stays and remembers its work until the session ends'
-const TASK = 'Each agent does one task, writes its file and is gone'
-const box = (keep: string, task: string) => ({
-  tool: 'AskUserQuestion',
-  questions: [
-    {
-      question: QUESTION,
-      header: 'Agents',
-      multiSelect: false,
-      options: [
-        { label: 'Keep them', description: keep },
-        { label: 'Per task', description: task },
-      ],
-    },
-  ],
-})
+const box = (question: string) => [question, { options: ['Keep them', 'Per task'], header: 'Agents' }]
 
 for (const [label, mode] of [['Keep them', 'keep'], ['Per task', 'task']] as const) {
   test(`the box is asked once, and "${label}" is saved and answered`, async (_, on) => {
@@ -284,59 +274,46 @@ for (const [label, mode] of [['Keep them', 'keep'], ['Per task', 'task']] as con
     at.pick(label)
 
     expect(await askMode($)).toBe(mode)
-    expect(at.asked).toEqual([box(KEEP, TASK)])
+    expect(at.asked).toEqual([box(QUESTION)])
     expect(at.text()).toBe(at.line(at.own, mode))
   })
 }
 
-for (const [mode, asked] of [
-  ['keep', box(`${KEEP} (on now)`, TASK)],
-  ['task', box(KEEP, `${TASK} (on now)`)],
-] as const) {
+for (const [mode, now] of [['keep', 'Now: Keep them.'], ['task', 'Now: Per task.']] as const) {
   test(`the box says that ${mode} is on now`, async (_, on) => {
     const { $, at } = host(on)
     at.put(at.line(at.own, mode))
     await askMode($)
 
-    expect(at.asked).toEqual([asked])
+    expect(at.asked).toEqual([box(`${QUESTION} ${now}`)])
   })
 }
 
-for (const [name, answer] of [
-  ['refused', async () => ({ deny: 'not now' })],
-  ['answered with an error', async () => ({ isError: true, result: 'The user dismissed the box', text: 'dismissed' })],
-  ['answered with an error that has no result', async () => ({ isError: true, result: undefined })],
-  ['answered with an error beside a label', async () => ({ isError: true, result: { answers: { [QUESTION]: 'Per task' } } })],
-  ['closed by itself', async () => ({ result: { answers: { [QUESTION]: 'Per task' }, afkTimeoutMs: 60_000 } })],
-  ['answered with a wish for other questions', async () => ({ result: { answers: { [QUESTION]: 'Per task' }, followUp: true } })],
-  ['left without an answer', async () => ({ result: { questions: [], answers: {} } })],
-  ['answered without answers', async () => ({ result: { questions: [] } })],
-  ['answered with something else than text', async () => ({ result: { answers: { [QUESTION]: ['Keep them'] } } })],
-  ["answered in the user's own words", async () => ({ result: { answers: { [QUESTION]: 'maybe later' } } })],
-  [
-    'dismissed',
-    async () => {
-      throw new Error('dismissed')
-    },
-  ],
-] as const) {
-  test(`a box that is ${name} chooses nothing, and the mode stays`, async (_, on) => {
-    const { $, at } = host(on)
-    at.put(at.line(at.own, 'keep'))
-    at.answer = answer
+test('a box that is dismissed chooses nothing, and the mode stays', async (_, on) => {
+  const { $, at } = host(on)
+  at.put(at.line(at.own, 'keep'))
 
-    expect(await askMode($)).toBe(null)
-    expect(at.asked.length).toBe(1)
-    expect(at.writes).toEqual([])
-  })
-}
+  expect(await askMode($)).toBe(null)
+  expect(at.asked.length).toBe(1)
+  expect(at.writes).toEqual([])
+})
+
+test("a box that is answered in the user's own words chooses nothing, and the mode stays", async (_, on) => {
+  const { $, at } = host(on)
+  at.put(at.line(at.own, 'keep'))
+  at.pick('maybe later')
+
+  expect(await askMode($)).toBe(null)
+  expect(at.asked.length).toBe(1)
+  expect(at.writes).toEqual([])
+})
 
 test('a pick does not turn the mode back on when it was turned off meanwhile', async (_, on) => {
   const { $, at } = host(on)
   at.put(at.line(at.own, 'ask'), at.line(OTHER, 'keep'))
   at.answer = async () => {
     await setCrewMode($, null)
-    return { result: { answers: { [QUESTION]: 'Keep them' } } }
+    return 'Keep them'
   }
 
   expect(await askMode($)).toBe(null)
@@ -359,3 +336,48 @@ test('a choice that cannot be saved is an error', async (_, on) => {
 
   await expect(askMode($)).rejects.toThrow('read-only')
 })
+
+// The boxes above are a stand-in's. Here the engine itself is asked, with what askMode asked the
+// stand-in. The plugin that asks is loaded alone, so it can import nothing, askMode included.
+const asker: Register = on => {
+  on('command.run', { command: 'ask-as' }, async ($, e) => {
+    const [question, options] = JSON.parse(e.args)
+    return { text: await $.ui.ask(question, options).catch(() => 'rejected') }
+  })
+}
+
+for (const [name, answers, text] of [
+  ['the label picked', ['Per task'], 'Per task'],
+  ["the user's own words", ['maybe later'], 'maybe later'],
+  ['a rejection when it is dismissed', [], 'rejected'],
+] as const) {
+  test(`the engine takes the box as it is asked, and answers ${name}`, { plugins: [{ name: 'asker', register: asker }] }, async ($, on) => {
+    const { $: standIn, at } = host(on)
+    at.put(at.line(at.own, 'keep'))
+    await askMode(standIn)
+    const shown: unknown[] = []
+    on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+      shown.push(e.questions)
+      const [answer] = answers
+      return { result: { questions: e.questions, answers: answer ? { [`${QUESTION} Now: Keep them.`]: answer } : {} } } as never
+    })
+    const ran = await $.command.run({ command: 'ask-as', args: JSON.stringify(at.asked[0]) } as Parameters<
+      typeof $.command.run
+    >[0])
+
+    expect(ran.text).toBe(text)
+    expect(shown).toEqual([
+      [
+        {
+          question: `${QUESTION} Now: Keep them.`,
+          header: 'Agents',
+          options: [
+            { label: 'Keep them', description: '' },
+            { label: 'Per task', description: '' },
+          ],
+          multiSelect: false,
+        },
+      ],
+    ])
+  })
+}
