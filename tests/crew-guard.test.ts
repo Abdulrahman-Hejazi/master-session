@@ -15,6 +15,16 @@ const AGENT: AgentAt = { cwd: SHOP, home: 'C:/Users/me', folder: SHOP, report: `
 const bash = (command: string): Call => ['Bash', { command }]
 const write = (file_path: string): Call => ['Write', { file_path, content: '' }]
 const edit = (file_path: string): Call => ['Edit', { file_path, old_string: 'a', new_string: 'b' }]
+/** Tools that make another session run. */
+const SESSION_TOOLS: Call[] = [
+  ['mcp__ccd_session__start_session', { title: 'x' }],
+  ['mcp__ccd_session__hand_off_to_session', { title: 'x' }],
+  ['RemoteTrigger', { action: 'run' }],
+  ['mcp__scheduled-tasks__create_scheduled_task', {}],
+  ['mcp__scheduled-tasks__update_scheduled_task', {}],
+  ['mcp__scheduled-tasks__run_scheduled_task', {}],
+]
+const WORKTREE_TOOLS: Call[] = [['EnterWorktree', {}], ['ExitWorktree', { action: 'keep' }], ['mcp__ccd_host__clean_up_worktrees', {}]]
 const show = ([tool, input]: Call) => `${tool} ${JSON.stringify(input)}`
 
 // ---------- the master ----------
@@ -44,6 +54,7 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       edit(`${REQUEST}/01-explorer.md`),
       edit('docs\\master-agent\\2026-12-29-a\\01-explorer.md'),
       edit('/d/WORK/shop/docs/master-agent/2026-12-29-a/00-plan.md/../01-explorer.md'),
+      edit('docs/master-agent./2026-12-29-a/01-explorer.md'),
     ],
   },
   {
@@ -56,6 +67,7 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       edit('src/a.ts'),
       edit('notes.txt'),
       write('src/a.ts'),
+      write('docs/a.md/../a.ts'),
       ['MultiEdit', { file_path: 'a.md', edits: [{ file_path: 'src/a.ts' }] }],
       ['NotebookEdit', { notebook_path: 'a.ipynb', new_source: '' }],
     ],
@@ -71,6 +83,7 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       ['Grep', { pattern: 'x', path: 'docs', glob: '*.md' }],
       ['Glob', { pattern: '**/*.md' }],
       ['Glob', { pattern: 'docs/master-agent/**/*.md' }],
+      ['Grep', { pattern: 'x', path: 'docs/v1.2', glob: '*.md' }],
     ],
     refused: [
       ['Grep', { pattern: 'x' }],
@@ -83,6 +96,9 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       ['Grep', { pattern: 'x', glob: '*.ts', type: 'md' }],
       ['Grep', { pattern: 'x', path: 'src/a.ts', glob: '*.md' }],
       ['Grep', { pattern: 'x', path: 'src/a.ts', type: 'md' }],
+      ['Grep', { pattern: 'x', path: 'src/Makefile', type: 'md' }],
+      ['Grep', { pattern: 'x', path: 'Dockerfile', glob: '*.md' }],
+      ['Grep', { pattern: 'x', path: '.env', glob: '*.md' }],
       ['Glob', { pattern: '**/*' }],
       ['Glob', { pattern: 'src/**' }],
       ['Glob', { pattern: '*.{md,ts}' }],
@@ -115,6 +131,7 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       ['Agent', { subagent_type: 'tester', prompt: 'x' }],
       ['Agent', { prompt: 'x' }],
       ['Agent', { subagent_type: 'master-session:tester', isolation: 'remote', prompt: 'x' }],
+      ['Agent', { subagent_type: 'master-session:tester', isolation: 'worktree', prompt: 'x' }],
       ['Workflow', { script: 'x' }],
     ],
   },
@@ -130,9 +147,8 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       ['SendMessage', { to: 'local_other', message: 'x' }],
       ['SendMessage', { message: 'x' }],
       ['mcp__ccd_session_mgmt__send_message', { session_id: 'local_other', message: 'x' }],
-      ['mcp__ccd_session__start_session', { title: 'x' }],
-      ['mcp__ccd_session__hand_off_to_session', { title: 'x' }],
-      ['EnterWorktree', {}],
+      ...SESSION_TOOLS,
+      ...WORKTREE_TOOLS,
     ],
   },
   {
@@ -155,6 +171,7 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       ['AskUserQuestion', { questions: [] }],
       ['TaskStop', { task_id: 'a1b2c3' }],
       ['TaskCreate', { subject: 'x' }],
+      ['CronCreate', { cron: '0 9 * * *' }],
       ['ToolSearch', { query: 'x' }],
       [`${UUID}getJiraIssue`, {}],
       [`${UUID}slack_send_message`, {}],
@@ -163,6 +180,8 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       ['mcp__github__get_commit', {}],
       [`${UUID}get_file_contents`, {}],
       ['mcp__gitlab__list_merge_requests', {}],
+      ['mcp__ccd_pr__set_auto_merge', {}],
+      ['mcp__ccd_pr__get_status', {}],
     ],
   },
 ]
@@ -189,7 +208,8 @@ test('the master may search a folder of its own whose name has a dot', () => {
 test("the master's refusals say which agent does it instead", () => {
   const reason = ([tool, input]: Call) => masterVerdict(tool, input, MASTER) ?? ''
   expect(reason(['Read', { file_path: 'src/a.ts' }])).toMatch(/explorer.*analyst/)
-  expect(reason(edit('src/a.ts'))).toMatch(/implementer/)
+  expect(reason(['Grep', { pattern: 'x' }])).toMatch(/`docs\/\*\*\/\*\.md`/)
+  expect(reason(edit('src/a.ts'))).toMatch(/implementer.*tester.*docs writer/)
   expect(reason(bash('npm test'))).toMatch(/implementer.*tester.*git agent/)
   expect(reason(['mcp__github__get_commit', {}])).toMatch(/git agent/)
 })
@@ -213,7 +233,13 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
   { name: 'write their own handover file', calls: [write(AGENT.report), edit(AGENT.report)], allowedFor: ALL },
   {
     name: 'write no other handover file and not the plan',
-    calls: [write(`${REQUEST}/02-analyst.md`), edit(`${REQUEST}/00-plan.md`), write(`${OTHER}/docs/master-agent/2026-12-29-b/01-tester.md`)],
+    calls: [
+      write(`${REQUEST}/02-analyst.md`),
+      edit(`${REQUEST}/00-plan.md`),
+      write('docs/master-agent./2026-12-29-a/02-analyst.md'),
+      write('docs/master-agent /2026-12-29-a/02-analyst.md'),
+      write(`${OTHER}/docs/master-agent/2026-12-29-b/01-tester.md`),
+    ],
     allowedFor: NONE,
   },
   { name: 'change code only as implementer', calls: [edit('src/a.ts'), edit(`${OTHER}/src/a.ts`)], allowedFor: ['implementer'] },
@@ -244,6 +270,14 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       'git log 2>&1',
       'git log 2>/dev/null',
       'git log 2>$null',
+      "# Look, don't touch\ngit status",
+      "git status # what's new",
+      'git log --grep=it\\\'s',
+      'git log --author="the \\"b\\" team; or | so"',
+      "git log --grep='it'\\''s; so'",
+      'git log -- src/{a,b}.ts',
+      'Set-Location D:/x; git status',
+      'command -v git',
     ].map(bash),
     allowedFor: ALL,
   },
@@ -264,8 +298,93 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       '"C:/Program Files/Git/bin/git.exe" push',
       'git log "$(git push)"',
       'git branch -D x',
+      'git branch --show-current x',
+      "# plain comment\ngit push",
+      "git status # what's new\ngit push",
+      "git log --grep=it\\'s; git push",
+      'git commit -m "5\\" disk" && git push',
+      "git commit -m 'Don'\\''t round' && git push",
+      'bash -euo pipefail -c "git push"',
+      "bash -c $'git push'",
+      'cmd //c "git push"',
+      'cmd //c git push',
+      '# Don\'t include the build output\ngit add src && git commit -m "x"',
+      "git ls-files -m | xargs -d '\\n' git add",
+      'git ls-files | xargs -I % git add %',
+      'env -u GIT_DIR git push',
+      '/usr/bin/env git push',
+      'winpty git push',
+      'Start-Process git -ArgumentList push',
+      'git log "`git push`"',
     ].map(bash),
     allowedFor: ['git-agent'],
+  },
+  {
+    name: 'hide no change in git behind quotes, comments, pipes and other programs',
+    calls: [
+      "npm test # doesn't need a server\ngit push",
+      "sed -i 's/it'\\''s/its/' a.ts && git add a.ts && git commit -m x",
+      'echo "5\\" disk" && git push',
+      'npm test && $r=git push',
+      'bash <<< "git push"',
+      "echo 'git push' | bash",
+      'if true; then x; elif git push; then y; fi',
+      "bash -c \"$(cat <<'EOF'\ngit push\nEOF\n)\"",
+      'eval "$(echo git push)"',
+      "bash <<'END-X'\ngit push\nEND-X",
+      'bash <<\\EOF\ngit push\nEOF',
+      'echo $((1<<2))\ngit push',
+      'echo "it is; git push',
+      'git log --author="a',
+      "echo it's; git push",
+    ].map(bash),
+    allowedFor: NONE,
+  },
+  {
+    name: 'run nothing else behind quotes and comments',
+    calls: [
+      "git log -3 # don't page\nnpm test",
+      "git log --grep=it\\'s; npm test",
+      "git log --author='Don'\\''t' && npm test",
+      'git log "`npm test`"',
+      'env -i npm test git',
+      'echo "it is',
+    ].map(bash),
+    allowedFor: CODERS,
+  },
+  {
+    name: 'are read by the rules of PowerShell there',
+    calls: [
+      ['PowerShell', { command: 'cd "D:\\x\\"; npm test' }],
+      ['PowerShell', { command: 'git log --author="a`"b"; npm test' }],
+      ['PowerShell', { command: "git log <# don't #>; npm test # it's" }],
+    ],
+    allowedFor: CODERS,
+  },
+  {
+    name: 'change nothing in git through PowerShell',
+    calls: [
+      ['PowerShell', { command: 'echo "a `" b"; git push' }],
+      ['PowerShell', { command: "'git push' | iex" }],
+    ],
+    allowedFor: NONE,
+  },
+  {
+    name: 'ask git what it knows, beyond looking, with a full shell',
+    calls: [
+      'git rev-parse HEAD',
+      'git grep x',
+      'git describe --tags',
+      'git merge-base main HEAD',
+      'git ls-tree HEAD',
+      'git cat-file -p HEAD',
+      'B="$(git branch --show-current)"',
+      'git -C ../x branch --show-current',
+      'git --version',
+      'gh pr diff 1',
+      'gh -R o/r pr diff 1',
+    ].map(bash),
+    allowedFor: [...CODERS, 'git-agent'],
   },
   { name: 'send git output to a file only with a full shell', calls: [bash('git diff > a.txt'), bash('git log 2>&1 >> a.txt')], allowedFor: CODERS },
   {
@@ -312,10 +431,23 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
     allowedFor: CODERS,
   },
   { name: 'look at a pull request', calls: [bash('gh pr view 1'), bash('glab mr list')], allowedFor: [...CODERS, 'git-agent'] },
-  { name: 'act on a pull request only as git agent', calls: [bash('gh pr merge 1'), bash('glab mr approve 1')], allowedFor: ['git-agent'] },
   {
-    name: 'use a code host or make a worktree only as git agent',
-    calls: [['mcp__github__get_commit', {}], [`${UUID}merge_pull_request`, {}], ['EnterWorktree', {}]],
+    name: 'act on a pull request only as git agent',
+    calls: [
+      bash('gh pr merge 1'),
+      bash('glab mr approve 1'),
+      ['PowerShell', { command: '$gh = "C:/Program Files/GitHub CLI/gh.exe"; & $gh pr merge 1' }],
+    ],
+    allowedFor: ['git-agent'],
+  },
+  {
+    name: 'use a code host, or make and remove worktrees, only as git agent',
+    calls: [
+      ['mcp__github__get_commit', {}],
+      [`${UUID}merge_pull_request`, {}],
+      ['mcp__ccd_pr__set_auto_merge', {}],
+      ...WORKTREE_TOOLS,
+    ],
     allowedFor: ['git-agent'],
   },
   {
@@ -330,6 +462,8 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       ['SubagentHandback', { message: 'x' }],
       ['Skill', { skill: 'pdf' }],
       [`${UUID}getJiraIssue`, {}],
+      ['CronCreate', { cron: '0 9 * * *' }],
+      ['mcp__ccd_pr__get_status', {}],
       ['mcp__Claude_Browser__preview_start', { url: 'https://example.com' }],
     ],
     allowedFor: ALL,
@@ -342,8 +476,7 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       ['AskUserQuestion', { questions: [] }],
       ['SendMessage', { to: 'main', message: 'x' }],
       ['mcp__ccd_session_mgmt__send_message', { session_id: 'local_owner', message: 'x' }],
-      ['mcp__ccd_session__start_session', { title: 'x' }],
-      ['mcp__ccd_session__hand_off_to_session', { title: 'x' }],
+      ...SESSION_TOOLS,
       ['Skill', { skill: 'master-session:master-agent' }],
       ['Skill', { skill: 'master-session:master-session', args: 'off' }],
       ['Skill', { skill: 'master-agent' }],
@@ -373,12 +506,14 @@ test('the git agent commits with a message of several lines', () => {
   for (const command of [
     `git commit -m "$(cat <<'EOF'\n${message}\nEOF\n)"`,
     `git commit -F - <<'EOF'\n${message}\nEOF`,
-    `git commit -m @'\n${message}\n'@`,
+    `git commit -m "$(cat <<'END-X'\n${message}\nEND-X\n)" # it's done`,
+    "git commit -m 'Use `a` and $(b)'",
     'gh pr create \\\n  --title "Refunds" \\\n  --body "a > b"',
     'git -c core.pager=cat stash drop stash@{0}',
   ]) {
     expect(agentVerdict('git-agent', 'Bash', { command }, AGENT)).toBe(null)
   }
+  expect(agentVerdict('git-agent', 'PowerShell', { command: `git commit -m @'\n${message}\n'@` }, AGENT)).toBe(null)
 })
 
 test('text written to a file is no command, but text given to a shell is', () => {
@@ -388,6 +523,17 @@ test('text written to a file is no command, but text given to a shell is', () =>
   expect(verdict("cat <<'EOF' | sh\ngit push\nEOF")).toMatch(/git agent/)
   expect(verdict('cat <<EOF\n$(git push)\nEOF')).toMatch(/git agent/)
   expect(verdict('powershell -enc ZwBpAHQA')).toMatch(/encoded/)
+  // What only mentions git isn't git.
+  for (const command of [
+    'echo "git push" > notes.txt',
+    'git ls-files | xargs grep git',
+    'if grep -q git a.txt; then npm test; fi',
+    "npm test # don't git push",
+    "echo it's",
+  ]) {
+    expect(verdict(command)).toBe(null)
+  }
+  expect(verdict("echo it's; git push")).toMatch(/quote/)
 })
 
 test("the agents' refusals say who does it instead", () => {
@@ -445,12 +591,21 @@ test('test files are known by folder or name, below the folder of the work', () 
     'e2e/a.ts',
     '__snapshots__/a.snap',
     'src\\ATest.java',
+    'ShopTests/Helper.swift',
+    'src/commonTest/kotlin/H.kt',
+    'a_test.ts',
+    'src/a.tests.ts',
+    'cypress/support/commands.ts',
+    '__fixtures__/a.json',
+    'jest.setup.ts',
     `${SHOP}/tests/a.ts`,
   ]
   const others = [
     'src/a.ts',
     'src/latest.java',
     'src/contest.py',
+    'src/Latests/a.ts',
+    'src/contests/a.ts',
     'src/attestation/a.ts',
     'tests/../src/a.ts',
     'tests',
@@ -467,6 +622,7 @@ test("a code host is known by its server or by its tools' names", () => {
     'mcp__github__create_branch',
     'mcp__plugin_gitlab_gitlab__search',
     'mcp__bitbucket__anything',
+    'mcp__ccd_pr__set_auto_merge',
     `${UUID}get_commit`,
     `${UUID}pull_request_read`,
     `${UUID}create_merge_request`,

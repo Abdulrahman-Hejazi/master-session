@@ -1,19 +1,28 @@
 // The master agent mode's rules, as pure functions: what its master and each of
 // the eight agent types may do. They refuse the usual ways out of a job and are
-// no sandbox. Master session's own rules are in guard.ts.
+// no sandbox. Master session's own rules are in guard.ts, and crew-shell.ts reads
+// the commands.
+//
+// Known gaps. The shell of an implementer or tester can write any file, and what
+// its scripts run isn't seen (more in crew-shell.ts). For the git agent, `rebase
+// --exec`, `bisect run`, `submodule foreach`, `gh alias`, git's hooks and GIT_*
+// variables can run programs. A code host's connector known only by an id passes
+// for names that other tools have too, such as create_branch. In a search by the
+// master a name decides what is a file: one without an extension that isn't
+// listed below passes, and a folder such as `billing.api` is refused.
 import type { AgentType } from '../types'
 import {
-  EDIT_TOOLS,
-  SHELL_TOOLS,
-  WRAPPERS,
-  editTargets,
-  isReadOnlyVc,
-  norm,
-  segments,
-  toolOf,
-  toolVariables,
-  under,
-} from './guard'
+  SUBSTITUTED,
+  commandsOf,
+  isEncoded,
+  programOf,
+  readCommand,
+  shellOf,
+  wrappedCommand,
+  type Script,
+  type Shell,
+} from './crew-shell'
+import { EDIT_TOOLS, WRAPPERS, editTargets, isReadOnlyVc, norm, toolVariables, under } from './guard'
 
 export const TYPES: readonly AgentType[] = [
   'explorer', 'analyst', 'planner', 'implementer', 'tester', 'reviewer', 'docs-writer', 'git-agent',
@@ -33,17 +42,19 @@ export type AgentAt = { cwd: string; home?: string; folder: string; report: stri
 // ---------- what a refusal says ----------
 
 const LOOKS = 'status, log, diff, show, blame, ls-files'
+/** What an implementer and a tester may ask git besides; `branch --show-current` and `--version` too. */
+const KNOWS = 'rev-parse, grep, describe, merge-base, ls-tree, cat-file'
 
 const MASTER_READS =
   "Master agent: the master doesn't open code. Give this to an explorer or an analyst; " +
-  'the master reads .md files and searches them with a glob such as `**/*.md`.'
-const MASTER_EDITS = 'Master agent: the master changes only .md files. Give code to an implementer and tests to a tester.'
+  'the master reads .md files and searches them with a glob such as `docs/**/*.md`.'
+const MASTER_EDITS = 'Master agent: the master changes only .md files. Give code to an implementer, tests to a tester and other text to a docs writer.'
 const MASTER_HANDOVER =
   "Master agent: a handover file is changed only by the agent it belongs to. Write in the request's 00-plan.md, or ask that agent."
 const MASTER_RUNS =
   'Master agent: the master runs no commands. Give builds and scripts to an implementer, tests to a tester and git to the git agent.'
 const MASTER_AGENTS =
-  `Master agent: the master starts only its own types, on this computer. Use one of ${TYPES.map(type => `master-session:${type}`).join(', ')}.`
+  `Master agent: the master starts only its own types, without \`isolation\`: the brief names their folder. Use one of ${TYPES.map(type => `master-session:${type}`).join(', ')}.`
 const MASTER_SESSIONS =
   'Master agent: the master writes only to its agents and its own master, and starts no sessions or worktrees. Give the work to one of its agents.'
 const MODE_REASON = "Master agent: only the user turns a mode on or off. Leave the modes' skills and lists of sessions to them."
@@ -54,7 +65,7 @@ const AGENT_STARTS =
 const AGENT_ASKS = "Master agent: agents don't ask the user. Put it under Open questions in your handover file; the master asks."
 const AGENT_WRITES_TO =
   'Master agent: agents start no sessions and write to nobody. Put it in your handover file; the master passes it on.'
-const AGENT_WORKTREE = 'Master agent: worktrees are made by the git agent. Work in the folder your brief names.'
+const AGENT_WORKTREE = 'Master agent: worktrees are made and removed by the git agent. Work in the folder your brief names.'
 const AGENT_HANDOVER =
   'Master agent: in docs/master-agent an agent writes only its own handover file, the one its brief names. The rest is left to the master and the other agents.'
 
@@ -65,8 +76,11 @@ const ONLY_GIT =
   'Master agent: the git agent runs only cd, git, gh and glab, with no pipe, no output to a file and no git setting that runs a program. ' +
   'An implementer or a tester runs the rest.'
 const CODER_GIT =
-  `Master agent: with git this agent only looks (${LOOKS}, without \`-c\` or --output), and so with gh and glab. Leave the rest to the git agent.`
-const HIDDEN = "Master agent: an encoded command can't be checked. Write it out, and leave changes in git to the git agent."
+  `Master agent: with git, gh and glab this agent changes nothing. It may run git ${LOOKS} and ${KNOWS}, without \`-c\` or --output; ` +
+  'leave the rest to the git agent.'
+const UNREADABLE =
+  "Master agent: this command can't be checked, because it is encoded or a quote in it doesn't close. " +
+  'Write it another way, and leave changes in git to the git agent.'
 
 const editReason = (type: AgentType) => {
   if (type === 'tester') return "Master agent: a tester changes only test files, in its brief's folder. Leave other code to an implementer."
@@ -82,10 +96,20 @@ const editReason = (type: AgentType) => {
 
 const AGENT_TOOLS = new Set(['Agent', 'Task'])
 const APP_MESSAGE = 'mcp__ccd_session_mgmt__send_message'
-const SESSION_STARTS = new Set(['mcp__ccd_session__start_session', 'mcp__ccd_session__hand_off_to_session'])
+/** Tools that make another session run. */
+const SESSION_STARTS = new Set([
+  'mcp__ccd_session__start_session', 'mcp__ccd_session__hand_off_to_session', 'RemoteTrigger',
+  'mcp__scheduled-tasks__create_scheduled_task', 'mcp__scheduled-tasks__update_scheduled_task',
+  'mcp__scheduled-tasks__run_scheduled_task',
+])
+const WORKTREE_TOOLS = new Set(['EnterWorktree', 'ExitWorktree', 'mcp__ccd_host__clean_up_worktrees'])
+/** The app's own pull request tools are a code host's; this one only looks. */
+const PR_STATUS = 'mcp__ccd_pr__get_status'
 const READ_TERMINAL = 'mcp__terminal__read_terminal'
-/** Tools that run the `command` they are given. */
-const COMMAND_TOOLS = new Set([...SHELL_TOOLS, 'Monitor', 'mcp__terminal__run_in_terminal'])
+/** Tools that run the `command` they are given, and the shell that reads it. */
+const COMMAND_TOOLS = new Map<string, Shell>([
+  ['Bash', 'sh'], ['Monitor', 'sh'], ['PowerShell', 'powershell'], ['mcp__terminal__run_in_terminal', 'powershell'],
+])
 /** The skill of either mode, also when copied into the user's own skills. */
 const MODE_SKILL = /\bmaster-(agent|session)\b/i
 const OWN_SKILL = /^(master-session:)?master-agent$/
@@ -124,7 +148,7 @@ const CODE_HOST_TOOLS = new Set([
 export function isCodeHost(tool: string): boolean {
   const [, server = '', name = ''] = /^mcp__(.+?)__(.+)$/.exec(tool) ?? []
 
-  return /github|gitlab|bitbucket/i.test(server) || CODE_HOST_TOOLS.has(name)
+  return /github|gitlab|bitbucket|^ccd_pr$/i.test(server) || CODE_HOST_TOOLS.has(name)
 }
 
 // ---------- files ----------
@@ -133,49 +157,67 @@ const textOf = (value: unknown) => (typeof value === 'string' ? value : '')
 
 const isMarkdown = (path: string) => /\.md$/i.test(path)
 
-/** `path` is one that norm() gave. */
+/** norm(), and for Windows also without the dots and spaces that it ignores at the end of a name. */
+function placeOf(raw: string, at: { cwd: string; home?: string }): string {
+  const path = norm(raw, at.cwd, at.home)
+
+  return /^[a-z]:/.test(path) ? path.replace(/[. ]+(?=\/|$)/g, '') : path
+}
+
+/** `path` is one that placeOf() gave. */
 const isInHandovers = (path: string) => path.includes('/docs/master-agent/')
 
 /** Whether every file a glob finds is Markdown: `{*.ts,*.md}`, `*.ts *.md` and `!*.md` are not such globs. */
 const isMarkdownGlob = (glob: string) => /^[^!\s,{}]+\.md$/i.test(glob.replace(/\{[^{}]*\}/g, '_'))
 
-/** Folders that hold tests, in lower case. */
-const TEST_FOLDER =
-  /^(tests?|spec|__tests__|__mocks__|__snapshots__|e2e|testdata|androidtest|integrationtest|testfixtures|.+\.(unit|integration|functional|e2e)?tests?)$/
+/** Files without an extension, and dotfiles, in lower case: a search in one ignores its glob. */
+const BARE_FILE =
+  /(^|\/)((make|docker|jenkins|gem|proc|rake|vagrant|brew|pod|just)file|license|notice|readme|changelog|codeowners|gradlew|mvnw|\.env|\.\w+(rc|ignore|attributes|modules))$/i
+
+/** Whether a path that norm() gave looks like a file: `src/a.ts` and `Makefile`, not `docs/v1.2`. */
+const isFile = (path: string) => /[^/]\.(?!\d+$)[^/.]+$/.test(path) || BARE_FILE.test(path)
+
+const TEST_FOLDERS = [
+  /^(tests?|spec|__(tests|mocks|snapshots|fixtures)__|e2e|cypress|testdata|testfixtures|.+\.(unit|integration|functional|e2e)?tests?)$/i,
+  // The capital tells ShopTests and commonTest from latests and contest.
+  /[A-Za-z0-9]Tests$/,
+  /^[a-z]\w*Test$/,
+]
 const TEST_NAMES = [
-  /\.(test|spec|e2e|cy)\.\w+$/i,
+  /\.(tests?|spec|e2e|cy)\.\w+$/i,
   /^(test_.*|conftest)\.py$/,
-  /_test\.(py|go|rb|exs?|dart|cc|cpp|c)$/,
+  /_test\.(py|go|rb|exs?|dart|cc|cpp|c|[jt]sx?)$/,
   /_spec\.rb$/,
+  /^(jest|vitest)\.setup\.\w+$/,
   // The capital tells ATest.java from latest.java.
   /(Tests?|Spec)\.(java|kt|scala|groovy|cs|fs|vb|swift|php)$/,
 ]
 
-/** `name` is the file's name as written: norm() lowers the case on Windows, and ATest.java needs its capital. */
-function isTestPath(path: string, name: string, folder: string): boolean {
+/** `raw` is the path as written: norm() lowers the case on Windows, and ATest.java needs its capital. */
+function isTestPath(path: string, raw: string, folder: string): boolean {
   const root = norm(folder, folder)
   if (!under(path, root, root)) return false
-  const folders = path.slice(root.length + 1).split('/').slice(0, -1)
+  const written = raw.split(/[\\/]/)
+  const parts = path.slice(root.length + 1).split('/').map(part => written.find(name => name.toLowerCase() === part) ?? part)
+  const name = parts.pop() ?? ''
 
-  return folders.some(part => TEST_FOLDER.test(part.toLowerCase())) || TEST_NAMES.some(pattern => pattern.test(name))
+  return parts.some(part => TEST_FOLDERS.some(pattern => pattern.test(part))) || TEST_NAMES.some(pattern => pattern.test(name))
 }
-
-const nameOf = (path: string) => path.replace(/\\/g, '/').split('/').pop() ?? ''
 
 /** Whether a file is a test, by its name and its folders below `folder`. */
 export function isTestFile(path: string, folder: string): boolean {
-  return isTestPath(norm(path, folder), nameOf(path), folder)
+  return isTestPath(norm(path, folder), path, folder)
 }
 
 /** Why this type may not change the file, or null when it may. */
 function editVerdict(type: AgentType, raw: string, at: AgentAt): string | null {
-  const path = norm(raw, at.cwd, at.home)
+  const path = placeOf(raw, at)
   if (MODE_LIST.test(path)) return MODE_REASON
-  if (at.report !== '' && path === norm(at.report, at.cwd, at.home)) return null
+  if (at.report !== '' && path === placeOf(at.report, at)) return null
   if (isInHandovers(path)) return AGENT_HANDOVER
   const isAllowed =
     type === 'implementer' ||
-    (type === 'tester' && isTestPath(path, nameOf(raw), at.folder)) ||
+    (type === 'tester' && isTestPath(path, raw, at.folder)) ||
     (type === 'docs-writer' && /\.(md|txt)$/i.test(path))
 
   return isAllowed ? null : editReason(type)
@@ -184,6 +226,7 @@ function editVerdict(type: AgentType, raw: string, at: AgentAt): string | null {
 // ---------- commands ----------
 
 const GIT_LOOKS = new Set(LOOKS.split(', '))
+const GIT_KNOWS = new Set(KNOWS.split(', '))
 /** Options before git's subcommand whose value is the next word. */
 const GIT_VALUE_FLAGS = new Set(['-C', '--git-dir', '--work-tree', '--namespace'])
 /** Options that make a looking subcommand write a file or run a program. */
@@ -202,74 +245,6 @@ function commandReason(type: AgentType): string {
   return type === 'git-agent' ? ONLY_GIT : ONLY_LOOKING
 }
 
-/** Whether the text around a here-document goes to a shell, which runs it. */
-const RUNS_TEXT = new RegExp(`(^|[;|&(])\\s*([^\\s;|&(]*[\\\\/])?(${[...WRAPPERS].join('|')})(\\.exe)?\\b`, 'i')
-
-/** Drops here-documents and PowerShell here-strings, such as a commit message: they are text, unless a shell runs them. */
-function withoutTexts(command: string): string {
-  const isRun = (text: string, offset: number, rest: string, body: string, isLiteral: boolean) => {
-    const before = text.slice(0, offset).split('\n').pop() ?? ''
-    return RUNS_TEXT.test(before) || RUNS_TEXT.test(rest) || (!isLiteral && /\$\(|`/.test(body))
-  }
-
-  return command
-    .replace(/@(["'])[ \t]*\r?\n([\s\S]*?)\n\1@/g, (whole, quote: string, body: string, offset: number, text: string) =>
-      isRun(text, offset, '', body, quote === "'") ? whole : "''",
-    )
-    .replace(
-      /(?:\bcat\s*)?(?<!<)<<-?[ \t]*(["']?)(\w+)\1([^\n]*)\n([\s\S]*?\n)?[ \t]*\2(?=[\s)"]|$)/g,
-      (whole, quote: string, _end: string, rest: string, body: string | undefined, offset: number, text: string) =>
-        isRun(text, offset, rest, body ?? '', quote !== '') ? whole : rest,
-    )
-}
-
-/** The command without what segments() would split wrongly, and without redirections that write no file. */
-function plain(command: string): string {
-  return withoutTexts(command)
-    .replace(/(\s)[\\`]\r?\n/g, '$1')
-    .replace(/([@^])\{([^{}\s]*)\}/g, '$1$2')
-    .replace(/(?:&|\*|\d+)?>>?\s*(?:&\d+|&-|\/dev\/null|\$null|nul)(?=[\s;|&)"'`]|$)/gi, ' ')
-}
-
-/** The commands in `$(…)` between double quotes, which segments() takes for text. */
-function quotedCommands(command: string): string[] {
-  const found: string[] = []
-  let quote = ''
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i] ?? ''
-    if (quote === '"' && ch === '$' && command[i + 1] === '(') {
-      const start = i + 2
-      let depth = 1
-      for (i = start; i < command.length; i++) {
-        if (command[i] === '(') depth++
-        else if (command[i] === ')' && --depth === 0) break
-      }
-      found.push(command.slice(start, i))
-    } else if (quote !== '') {
-      if (ch === quote) quote = ''
-    } else if (ch === '"' || ch === "'") {
-      quote = ch
-    }
-  }
-
-  return found
-}
-
-const writesFile = (command: string) => command.replace(/"[^"]*"|'[^']*'/g, '').includes('>')
-
-/** The command a shell or `eval` is given: its arguments without the leading flags. */
-function wrapped(args: string[]): string {
-  let at = 0
-  while (/^(-|\/[a-z]{1,2}(:|$))/i.test(args[at] ?? '')) {
-    const flag = (args[at++] ?? '').toLowerCase()
-    // -c, -lc, -Command and its prefixes, /c and /k: the command follows.
-    if (/^-[a-z]*c$|^-com?m?a?n?d?$|^\/[ck]$/.test(flag)) break
-    if (/^-(o|ep|ex\w*|w|windowstyle|wd|workingdirectory)$/.test(flag)) at++
-  }
-
-  return args.slice(at).join(' ')
-}
-
 function isGitAllowed(type: AgentType, args: string[]): boolean {
   const settings: string[] = []
   let at = 0
@@ -282,40 +257,75 @@ function isGitAllowed(type: AgentType, args: string[]): boolean {
   const isLooking = GIT_LOOKS.has(args[at] ?? '')
   if (isLooking && args.slice(at + 1).some(arg => NOT_LOOKING.test(arg))) return false
   if (type === 'git-agent') return !settings.some(setting => RUNS_PROGRAM.test(setting))
+  if (settings.length > 0) return false
+  if (isLooking || !isCoder(type)) return isLooking
+  const isAsking = GIT_KNOWS.has(args[at] ?? '') || args.slice(at).join(' ') === 'branch --show-current'
 
-  return isLooking && settings.length === 0
+  return isAsking || args.length === 0 || args.join(' ') === '--version'
 }
 
+const isVcAllowed = (type: AgentType, tool: string, args: string[]) =>
+  type === 'git-agent' ||
+  (isCoder(type) && (isReadOnlyVc(tool, args) || (tool === 'gh' && /^((-R|--repo)[ =]\S+ )?pr diff\b/.test(args.join(' ')))))
+
 /** Why this type may not run the command, or null when it may. */
-function commandVerdict(type: AgentType, raw: string): string | null {
+function commandVerdict(type: AgentType, raw: string, shell: Shell): string | null {
   if (MODE_LIST.test(raw)) return MODE_REASON
+  const script = readCommand(raw, shell)
+  if (script !== null) return scriptVerdict(type, script, shell)
+
+  // A quote that doesn't close may hide what follows. With a full shell only git matters.
+  return isCoder(type) && !/\b(git|gh|glab)\b/i.test(raw) ? null : UNREADABLE
+}
+
+function scriptVerdict(type: AgentType, script: Script, shell: Shell): string | null {
   const reason = commandReason(type)
-  const command = plain(raw)
-  if (!isCoder(type) && writesFile(command)) return reason
-  for (const inner of quotedCommands(command)) {
-    const verdict = commandVerdict(type, inner)
+  if (!isCoder(type) && script.writesFile) return reason
+  for (const inner of script.inner) {
+    const verdict = scriptVerdict(type, inner, shell)
     if (verdict !== null) return verdict
   }
-  const vars = toolVariables(command)
-  for (const words of segments(command)) {
-    const { tool, at } = toolOf(words, vars)
+  const vars = toolVariables(script.text)
+  const commands = commandsOf(script)
+  const readers = new Map<string[], Shell>()
+  for (const words of commands) {
+    const { tool, at } = programOf(words, vars, isCoder(type))
     const args = words.slice(at + 1)
     if (WRAPPERS.has(tool)) {
-      if (/^(pwsh|powershell)$/.test(tool) && args.some(arg => /^-(ec?|en[a-z]*)$/i.test(arg))) return HIDDEN
-      const inner = wrapped(args)
-      if (inner === '' && !isCoder(type)) return reason
-      const verdict = commandVerdict(type, inner)
-      if (verdict !== null) return verdict
+      if (isEncoded(tool, args)) return UNREADABLE
+      const hereString = args.indexOf('<<<')
+      const given = wrappedCommand(tool, hereString === -1 ? args : args.slice(0, hereString))
+      if (given === '' && !isCoder(type)) return reason
+      if (given === '' || given.includes(SUBSTITUTED)) readers.set(words, shellOf(tool))
+      for (const command of [given, ...(hereString === -1 ? [] : args.slice(hereString + 1))]) {
+        const verdict = commandVerdict(type, command, shellOf(tool))
+        if (verdict !== null) return verdict
+      }
     } else if (tool === 'git') {
       if (!isGitAllowed(type, args)) return reason
     } else if (tool === 'gh' || tool === 'glab') {
-      if (type !== 'git-agent' && !(isCoder(type) && isReadOnlyVc(tool, args))) return reason
-    } else if (!isCoder(type) && tool !== 'cd' && tool !== '') {
-      return reason
+      if (!isVcAllowed(type, tool, args)) return reason
+    } else if (!isCoder(type)) {
+      // `cat <<EOF` only passes a text on, such as a commit message.
+      const isText = tool === 'cat' && args.length === 0 && script.inputs.length > 0
+      if (!isText && !['cd', 'set-location', ''].includes(tool)) return reason
     }
     // `xargs git log` or `GIT_EXTERNAL_DIFF=x git diff`: what stands before git counts too.
     const isOnlyLooking = !isCoder(type) && type !== 'git-agent'
     if (isOnlyLooking && words.slice(0, at).some(word => !PAGER_OFF.test(word))) return reason
+  }
+  // A shell without a command runs its input, and one given `"$(…)"` that output:
+  // a here-document, or what the other commands print.
+  const others = [...commands.filter(words => !readers.has(words)), ...script.inner.flatMap(commandsOf)]
+  const run = [
+    ...[script, ...script.inner].flatMap(({ inputs }) => inputs),
+    ...others.flatMap(words => [words.slice(1).join(' '), words.join(' ')]),
+  ]
+  for (const reader of new Set(readers.values())) {
+    for (const command of run) {
+      const verdict = commandVerdict(type, command, reader)
+      if (verdict !== null) return verdict
+    }
   }
 
   return null
@@ -325,17 +335,17 @@ function commandVerdict(type: AgentType, raw: string): string | null {
 
 /** Why the master may not make this tool call, or null when it may. */
 export function masterVerdict(tool: string, input: Record<string, unknown>, at: MasterAt): string | null {
-  const pathOf = (raw: string) => norm(raw, at.cwd, at.home)
+  const pathOf = (raw: string) => placeOf(raw, at)
   if (tool === 'Read') return isMarkdown(pathOf(textOf(input.file_path))) ? null : MASTER_READS
   if (tool === 'Glob') return isMarkdownGlob(textOf(input.pattern)) ? null : MASTER_READS
   if (tool === 'Grep') {
     const path = pathOf(textOf(input.path))
     if (isMarkdown(path)) return null
-    // A file is searched whatever the glob says. A name with a dot is taken for a file, unless the master is in it.
-    const isFile = /[^/]\.[^/]+$/.test(path) && !under(pathOf(at.cwd), path, at.cwd)
+    // A file is searched whatever the glob says. The master's own folder is none, whatever its name.
+    const isInFile = isFile(path) && !under(pathOf(at.cwd), path, at.cwd)
     // ripgrep lets a glob override the type.
     const isMarkdownOnly = textOf(input.glob) ? isMarkdownGlob(textOf(input.glob)) : /^(md|markdown)$/i.test(textOf(input.type))
-    return isMarkdownOnly && !isFile ? null : MASTER_READS
+    return isMarkdownOnly && !isInFile ? null : MASTER_READS
   }
   if (tool === 'LSP') return MASTER_READS
   if (EDIT_TOOLS.has(tool)) {
@@ -347,14 +357,14 @@ export function masterVerdict(tool: string, input: Record<string, unknown>, at: 
   if (COMMAND_TOOLS.has(tool) || isTerminal || startsServer(tool, input)) return MASTER_RUNS
   if (tool === 'Workflow') return MASTER_AGENTS
   if (AGENT_TOOLS.has(tool)) {
-    return typeOf(textOf(input.subagent_type)) !== null && input.isolation !== 'remote' ? null : MASTER_AGENTS
+    return typeOf(textOf(input.subagent_type)) !== null && !input.isolation ? null : MASTER_AGENTS
   }
   if (tool === 'SendMessage' || tool === APP_MESSAGE) {
     const to = textOf(tool === APP_MESSAGE ? input.session_id : input.to)
     const isKnown = to === at.ownMaster || (tool === 'SendMessage' && at.agents.includes(to))
     return to !== '' && isKnown ? null : MASTER_SESSIONS
   }
-  if (SESSION_STARTS.has(tool) || tool === 'EnterWorktree') return MASTER_SESSIONS
+  if (SESSION_STARTS.has(tool) || WORKTREE_TOOLS.has(tool)) return MASTER_SESSIONS
   if (tool === 'Skill' && MODE_SKILL.test(textOf(input.skill))) {
     return OWN_SKILL.test(textOf(input.skill)) && String(input.args ?? '').trim() === '' ? null : MODE_REASON
   }
@@ -371,10 +381,11 @@ export function agentVerdict(type: AgentType, tool: string, input: Record<string
   if (EDIT_TOOLS.has(tool)) {
     return editTargets(tool, input).map(raw => editVerdict(type, raw ?? '', at)).find(verdict => verdict !== null) ?? null
   }
-  if (COMMAND_TOOLS.has(tool)) return commandVerdict(type, textOf(input.command))
+  const shell = COMMAND_TOOLS.get(tool)
+  if (shell !== undefined) return commandVerdict(type, textOf(input.command), shell)
   if (startsServer(tool, input)) return isCoder(type) ? null : commandReason(type)
-  if (type === 'git-agent') return null
-  if (tool === 'EnterWorktree') return AGENT_WORKTREE
+  if (type === 'git-agent' || tool === PR_STATUS) return null
+  if (WORKTREE_TOOLS.has(tool)) return AGENT_WORKTREE
 
   return isCodeHost(tool) ? CODE_HOST : null
 }
