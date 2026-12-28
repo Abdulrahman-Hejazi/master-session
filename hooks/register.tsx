@@ -3,7 +3,7 @@
 // In a session registered as the master it is also the guard: it blocks code
 // edits, code reading, git, and acting (not looking) with glab/gh (guard.ts).
 //
-// In a master session and in each of its sub-sessions it keeps a pane open
+// In a master session and in each of its sub-sessions, the CLI's left out, it keeps a pane open
 // that shows the group's sessions (and this session's own subagents): what
 // each is doing, the folders and files it touches now, and how far through
 // its task list it is. In a sub-session it also asks the model to keep its
@@ -34,7 +34,7 @@ import { drawnViews, followDiagram, forgetDetails, hookPane, isDiagramFollowed, 
 import { checksBegun, hookPublisher, roleChanged, startPublishing } from './publish'
 import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
 import { readSettings } from './settings'
-import { answerSubs } from './subs'
+import { answerSubs, isInCli } from './subs'
 import { PANE, whileShown } from './watch'
 
 /** The group summary's commands: the short name first, the original kept as an alias. */
@@ -85,7 +85,8 @@ async function writeMe($: EngineInterface, now: Me): Promise<boolean> {
   return before.some(was => was.role !== now.role)
 }
 
-const isPaneOn = async ($: EngineInterface) => (await readSettings($)).pane
+/** Whether the pane may be open here: it is turned on, and this is not the CLI. */
+const isPaneAllowed = async ($: EngineInterface) => !(await isInCli($)) && (await readSettings($)).pane
 
 /** Reads what the pane's list shows. Who asks while it is being read waits for that. */
 function refresh($: EngineInterface): Promise<void> {
@@ -156,11 +157,11 @@ async function chooseFollowers($: EngineInterface) {
 
 /** At each look at an open pane. One that is not shown asks for no setting: it closes once it is shown. */
 async function lookedAt($: EngineInterface, isShown: boolean) {
-  if (isShown && !(await isPaneOn($))) return closePane($)
+  if (isShown && !(await isPaneAllowed($))) return closePane($)
   await chooseFollowers($)
 }
 
-/** The pane was turned off. If closing fails its followers stay, and the next look tries again. */
+/** The pane was turned off, or stayed open in the CLI. If closing fails its followers stay, and the next look tries again. */
 async function closePane($: EngineInterface) {
   await $.ui.close({ id: PANE })
   leaveList()
@@ -184,9 +185,9 @@ function openPane($: EngineInterface, role: Role) {
 
 const isToOpen = (role: Role) => role !== 'none' && openedFor !== role
 
-/** The pane opens by itself in a master and in a sub-session, once each, unless it is off or the role is old. */
+/** The pane opens by itself in a master and in a sub-session, once each, unless it may not or the role is old. */
 async function openOnce($: EngineInterface, role: Role, isOvertaken: () => boolean) {
-  if ((await isPaneOn($)) && !isOvertaken() && isToOpen(role)) openPane($, role)
+  if ((await isPaneAllowed($)) && !isOvertaken() && isToOpen(role)) openPane($, role)
 }
 
 /** After each check of this session's role: the pane, and the note to the model, go by it. */
@@ -197,15 +198,16 @@ async function roleChecked($: EngineInterface, now: Me, check: number) {
     await chooseFollowers($)
   }
   // It opens with its list read.
-  if (isToOpen(now.role) && (await isPaneOn($))) await refresh($).catch(() => undefined)
+  if (isToOpen(now.role) && (await isPaneAllowed($))) await refresh($).catch(() => undefined)
   await openOnce($, now.role, () => checksBegun() !== check)
 }
 
 /** The person asks for the pane: it opens with its list read, unless it was turned off meanwhile. */
 async function showPane($: EngineInterface) {
+  if (await isInCli($)) return
   await refresh($).catch(() => undefined)
   const { role } = await whoIsThis($)
-  if (await isPaneOn($)) openPane($, role)
+  if (await isPaneAllowed($)) openPane($, role)
 }
 
 // ---------- the guard: registry and folders ----------

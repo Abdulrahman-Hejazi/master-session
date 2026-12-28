@@ -21,7 +21,8 @@ seconds, with every task list always expanded.
 
 - Changing the guard or the master's skill.
 - Controlling sessions from the pane (messaging, stopping, approving).
-- A diagram in the terminal. It can't draw SVG, so it keeps today's list.
+- Any pane in the terminal (decided by the user on 2026-12-29): it never opens there, by itself or by
+  `/subs`, which answers as text. VS Code keeps today's list.
 - A diagram on mobile, which shows no panes. `/subs` stays the way to check from there.
 
 ## What would make this a failure
@@ -225,7 +226,7 @@ that turns the pane off; `/subs` as a short summary that is easy to read on a ph
 - "Context" means how full the context window is.
 - No message text is stored.
 - Off keeps the dots. Reduced motion lights the line.
-- The terminal, and sessions outside a group, keep the list.
+- VS Code, and sessions outside a group, keep the list.
 
 ## Left to the builder
 

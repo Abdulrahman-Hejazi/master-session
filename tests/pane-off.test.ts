@@ -13,7 +13,7 @@ const start = ($: Engine) => $.session.start({ cwd: 'D:/code/shop', surface: 'de
 const subs = ($: Engine, args = '') => $.command.run({ command: 'subs', args } as Parameters<typeof $.command.run>[0])
 const setMaster = ($: Engine, args: '' | 'off') =>
   $.command.run({ command: 'master-session:master-session', args } as Parameters<typeof $.command.run>[0])
-const mount = ($: Engine, surface: 'desktop' | 'terminal') =>
+const mount = ($: Engine, surface: 'desktop' | 'vscode') =>
   $.ui.mount({
     plugin: 'master-session',
     component: 'Pane',
@@ -53,7 +53,7 @@ async function doneIn(at: At, ms: number) {
 }
 const nothing = { fsCalls: [], looks: 0 }
 
-for (const surface of ['desktop', 'terminal'] as const) {
+for (const surface of ['desktop', 'vscode'] as const) {
   test(`/subs off closes the pane at once and leaves nothing running, on ${surface}`, async ($, on) => {
     surfacesAre(on, surface)
     const at = masterWorld(on)

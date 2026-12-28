@@ -166,7 +166,8 @@ meant, or the ask itself is unclear.
 
 ## 7. The group pane (master-session plugin)
 
-The plugin opens a pane for the user in the master and in every sub-session it started. In the
+The plugin opens a pane for the user in the master and in every sub-session it started, except in a
+terminal, where only `/subs` works. In the
 desktop app it is a live diagram of the group: each session's state (working, waiting for the user
 and why, idle), its steps done and the messages between sessions. A click on a session shows its
 task list, files, subagents and context use.

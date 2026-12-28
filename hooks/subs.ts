@@ -13,6 +13,16 @@ import { readGroup } from './watch'
 /** The pane's two moves, which need the state that register.tsx keeps. */
 type Pane = Record<'show' | 'close', () => Promise<void>>
 
+/**
+ * Whether the session runs in a terminal, where the person wants no pane. A
+ * pane is the session's, so an app that is attached as well gets none either.
+ */
+export async function isInCli($: EngineInterface): Promise<boolean> {
+  const surfaces: readonly string[] = await $.session.surfaces().catch(() => [])
+
+  return surfaces.includes('terminal')
+}
+
 /** The group as it is now, or outside any group the sessions that the list shows. */
 async function groupToTell($: EngineInterface, useFiles: boolean): Promise<Group> {
   const now = await $.clock.now()
@@ -38,7 +48,9 @@ async function switchPane($: EngineInterface, word: 'on' | 'off', pane: Pane): P
   publishAgain($)
   await pane.show()
 
-  return 'The pane is on.'
+  return (await isInCli($))
+    ? 'The pane is on, but never in a terminal: it opens in the desktop app and VS Code. /subs answers here as text.'
+    : 'The pane is on.'
 }
 
 /** What /subs answers to the words after it. */
@@ -51,5 +63,5 @@ export async function answerSubs($: EngineInterface, args: string, pane: Pane): 
   if (isOn) await pane.show()
   const text = summaryText(await groupToTell($, isOn))
 
-  return isOn ? text : `${text}\n\nThe pane is off. Turn it on with /subs on.`
+  return isOn || (await isInCli($)) ? text : `${text}\n\nThe pane is off. Turn it on with /subs on.`
 }

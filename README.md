@@ -102,7 +102,8 @@ skill applies there and nowhere else.
 
 ## The pane
 
-It opens by itself in a master and in each sub-session it started. In the desktop app it draws the
+It opens by itself in a master and in each sub-session it started, but never in a terminal (the
+`claude` command): there `/subs` answers as text. In the desktop app it draws the
 group as a live diagram, and a click on a session shows its details.
 
 **The diagram.** The master is in the middle, and a line joins it to each session around it. Every
@@ -166,13 +167,13 @@ pane shows the current one (a cleared master also stays registered).
 When your system asks for less motion, that wins: no pulse and no dots, the line lights up instead,
 and the button says `Motion: off (system setting)`.
 
-**Outside the desktop app**, in a terminal or VS Code, the pane is a list of the group's other
+**In VS Code** the pane is a list of the group's other
 sessions: each with its state (**Working**, **Waiting · 5m** once its turn ended, **Done** if that
 left every step done, **Quiet · 2h**), its queued messages, task list, earlier steps, folders and
 latest file, then the subagents of the session it is open in. A session with no task list shows the
 first line of its latest reply. The list is read from the transcripts, again every 30 seconds, so
 it can't tell that a session needs your OK, has a question or stopped on an error. The mobile app
-shows no panes: use `/subs` there.
+and a terminal show no panes: use `/subs` there.
 
 In a session outside any group the pane doesn't open by itself. `/subs` opens it as a list of the
 sessions active in the last 30 minutes, in the desktop app too.
@@ -184,7 +185,8 @@ off is the lighter setting. What a session reads and writes with no pane in view
 [below](#what-it-reads-writes-and-changes).
 
 **Turning it off.** `/subs off` closes the pane and keeps it from opening, in every session, until
-`/subs on`. The pane's own close button closes it in that session only, and `/subs` opens it again.
+`/subs on`. Both work from a terminal too, for the sessions elsewhere. The pane's own close
+button closes it in that session only, and `/subs` opens it again.
 
 In a sub-session the plugin adds a short note to the system prompt asking the model to keep its
 task list current, because that list is what the steps done are counted from.
@@ -196,8 +198,8 @@ is busy, and from the mobile app over Remote Control. The answer is for you alon
 to the model's context. (Claude Code's own `/status` can't carry it: the desktop app handles
 `/status` itself, so a plugin never sees it.)
 
-- `/subs`: the group in a few lines, the sessions that need you first. It also opens the pane; if
-  the pane is off it stays off, and the answer says so.
+- `/subs`: the group in a few lines, the sessions that need you first. It also opens the pane,
+  except in a terminal; if the pane is off it stays off, and the answer says so.
 
   ```
   6 sessions: 1 waiting, 2 working, 3 idle

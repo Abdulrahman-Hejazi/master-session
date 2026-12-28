@@ -729,7 +729,7 @@ test('a session that leaves its group gets the list back, and its group is no lo
   await ui.unmount()
 })
 
-for (const surface of ['terminal', 'vscode', 'mobile'] as const) {
+for (const surface of ['vscode', 'mobile'] as const) {
   test(`${surface} keeps the list in a group`, async ($, on) => {
     const at = masterWorld(on, SIX, [surface])
     await start($)
@@ -755,11 +755,11 @@ test('/subs right after a /clear keeps the diagram and its one follower', async 
   await ui.unmount()
 })
 
-test('/subs right after a /clear keeps the list of the group in a terminal', async ($, on) => {
-  const at = masterWorld(on, SIX, ['terminal'])
+test('/subs right after a /clear keeps the list of the group in VS Code', async ($, on) => {
+  const at = masterWorld(on, SIX, ['vscode'])
   await start($)
   await at.clock.advance(1_000)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   const heading = async () => (await ui.find({ type: 'Text', text: /^Sub-sessions · / }))?.text
   const before = await heading()
   expect(before).toBeDefined()
@@ -776,21 +776,21 @@ test('the diagram and the list are each followed while a surface draws them', as
   const ui = await shown($, at)
   expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
 
-  // The desktop app leaves, a terminal stays: its list goes on.
-  attach(at, 'terminal')
+  // The desktop app leaves, VS Code stays: its list goes on.
+  attach(at, 'vscode')
   await at.clock.advance(1_000)
   expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 0 })
-  const terminal = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect(await terminal.find({ type: 'Text', text: /late-sub/ })).toBe(undefined)
+  const other = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await other.find({ type: 'Text', text: /late-sub/ })).toBe(undefined)
   at.put(`${PROJECT}/late.jsonl`, `${BRIEF.replaceAll(GROUP, APP)}${row({ type: 'custom-title', customTitle: 'late-sub' })}`)
   await at.clock.advance(31_000)
-  expect(await terminal.find({ type: 'Text', text: /late-sub/ })).toBeDefined()
+  expect(await other.find({ type: 'Text', text: /late-sub/ })).toBeDefined()
   await subs($)
   await at.clock.advance(1_000)
   expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 0 })
 
   // Both are attached: both are followed.
-  attach(at, 'terminal', 'desktop')
+  attach(at, 'vscode', 'desktop')
   await at.clock.advance(1_000)
   expect(await minuteOf(at)).toEqual({ looks: 240, liveReads: 120 })
   expect(await ui.find({ type: 'Svg' })).toBeDefined()
@@ -798,7 +798,7 @@ test('the diagram and the list are each followed while a surface draws them', as
   attach(at, 'desktop')
   await at.clock.advance(1_000)
   expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 120 })
-  await terminal.unmount()
+  await other.unmount()
   await ui.unmount()
 })
 
@@ -903,7 +903,7 @@ test('a session that comes back on another surface gets the follower of what tha
   const ui = await shown($, at)
   leave(at)
   await at.clock.advance(5_000)
-  comeBack(at, 'terminal')
+  comeBack(at, 'vscode')
   await at.clock.advance(1_000)
   expect(await minuteOf(at)).toEqual({ looks: 120, liveReads: 0 })
   expect(at.fsCalls.filter(one => one === 'list C:/cfg/projects')).toHaveLength(2)
@@ -963,10 +963,10 @@ test('while the app cannot tell its surfaces, the diagram stays', async ($, on) 
 })
 
 test('off while the list is being read takes the role back for good', async ($, on) => {
-  const at = masterWorld(on, SIX, ['terminal'])
+  const at = masterWorld(on, SIX, ['vscode'])
   await start($)
   await at.clock.advance(1_000)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
   expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBeDefined()
 
   // This read has the registry from before, and ends after the role check.

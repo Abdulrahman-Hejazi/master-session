@@ -40,7 +40,7 @@ test('the pane of a sub-session opens once, by itself, with its list read', asyn
     plugin: 'master-session',
     component: 'Pane',
     requestId: PANE,
-    surface: 'terminal',
+    surface: 'vscode',
     props: {
       title: 'Session group',
       isFocused: false,
@@ -291,12 +291,12 @@ test('while the app does not list a session, the guard looks for it at most ever
   expect(at.fsCalls.filter(one => one === 'list C:/app/Claude-Data').length).toBeLessThanOrEqual(2)
 })
 
-const mountTerminal = ($: Engine) =>
+const mountList = ($: Engine) =>
   $.ui.mount({
     plugin: 'master-session',
     component: 'Pane',
     requestId: PANE,
-    surface: 'terminal',
+    surface: 'vscode',
     props: {
       title: 'Sub-sessions',
       isFocused: false,
@@ -316,7 +316,7 @@ async function untilLooked(at: ReturnType<typeof world>, count: number) {
 
 for (const isCheckSlow of [false, true]) {
   test(`off while the list that opens the pane is being read leaves no master's pane, its check ${isCheckSlow ? 'after' : 'before'} the read`, async ($, on) => {
-    on('session.surfaces', () => ({ value: ['terminal'] }))
+    on('session.surfaces', () => ({ value: ['vscode'] }))
     on('command.run', () => ({ text: '' }))
     const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
     base(on)
@@ -332,7 +332,7 @@ for (const isCheckSlow of [false, true]) {
 
     expect(await notesOf($)).toEqual([])
     expect(at.opens).toBe(0)
-    const ui = await mountTerminal($)
+    const ui = await mountList($)
     expect(await ui.find({ type: 'Text', text: /^Active in the last 30 minutes/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBe(undefined)
     await ui.unmount()
@@ -348,7 +348,7 @@ test('off while a list read writes what it found is not undone by that', async (
     }
     return next(e)
   })
-  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.surfaces', () => ({ value: ['vscode'] }))
   on('command.run', () => ({ text: '' }))
   const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
   await start($)
@@ -362,7 +362,7 @@ test('off while a list read writes what it found is not undone by that', async (
   await setMaster($, 'off')
   await at.clock.advance(120_000)
   await asked
-  const ui = await mountTerminal($)
+  const ui = await mountList($)
   expect(await ui.find({ type: 'Text', text: /^Active in the last 30 minutes/ })).toBeDefined()
   await ui.unmount()
 })
@@ -421,14 +421,14 @@ test('off takes the role back though its event still reads the role from before'
     if (e.key === 'me') isOld = false
     return next(e)
   })
-  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.surfaces', () => ({ value: ['vscode'] }))
   on('command.run', () => ({ text: '' }))
   const at = world(on, { files: { [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate') } })
   await start($)
   await at.clock.advance(1_000)
   await setMaster($, '')
   await at.clock.advance(1_000)
-  const ui = await mountTerminal($)
+  const ui = await mountList($)
   expect(await ui.find({ type: 'Text', text: /^Sub-sessions · / })).toBeDefined()
 
   at.panes = []
@@ -442,7 +442,7 @@ test('off takes the role back though its event still reads the role from before'
 })
 
 test('a list read that a new group overtook is repeated at the next look, not after 30 s', async ($, on) => {
-  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.surfaces', () => ({ value: ['vscode'] }))
   const at = world(on, {
     files: {
       [`${PROJECT}/conversation-1.jsonl`]: prompt('Coordinate'),
@@ -452,7 +452,7 @@ test('a list read that a new group overtook is repeated at the next look, not af
   })
   await start($)
   await at.clock.advance(1_000)
-  const ui = await mountTerminal($)
+  const ui = await mountList($)
   at.listTakesMs = 1_000
   await untilLooked(at, 1)
   // While the list is read, this session starts one of another group.
