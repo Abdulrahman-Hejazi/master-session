@@ -80,8 +80,11 @@ const TWO = [
   status({ id: 'billing', appId: 'local_app-billing', groups: [APP], startedIn: APP, title: 'billing-api', at: T0, state: 'working', steps: STEPS }),
   status({ id: 'web', appId: 'local_app-web', groups: [APP], startedIn: APP, title: 'web-app', at: T0 }),
 ]
-/** The master above the sub-session. */
-const ABOVE = status({ id: 'master-conversation', appId: GROUP, role: 'master', startedIn: null, title: 'platform', at: T0 })
+/** Around the sub-session: its master, and another that this one started. */
+const AROUND = [
+  status({ id: 'master-conversation', appId: GROUP, role: 'master', startedIn: null, title: 'platform', at: T0 }),
+  status({ id: 'search', appId: 'local_app-search', groups: [GROUP], startedIn: GROUP, title: 'search', at: T0, state: 'working', steps: STEPS }),
+]
 const EXPLORE = { id: 'a1', description: 'Look around', type: 'Explore', status: 'running', cwd: 'D:/code/shop', label: '', startTime: T0 }
 
 /** One of the three, started in the desktop app, with its role found. */
@@ -163,16 +166,18 @@ for (const kind of KINDS) {
 
 // ---------- /subs ----------
 
+// Two spaces before a line break: the answer is drawn as markdown.
 const SUBS: Record<Kind, { others: LiveStatus[]; text: string }> = {
   'a registered master': {
     others: TWO,
     text: '2 sessions: 1 working, 1 idle\n\n▸ billing-api 1/3: Fix the rounding\n\nIdle: web-app',
   },
   'a sub-session': {
-    others: [ABOVE],
-    text: '1 session: 1 idle\n\n★ platform: idle\n\nIdle: billing-api',
+    others: AROUND,
+    text: '2 sessions: 1 working, 1 idle\n\n★ platform: idle  \n▸ search 1/3: Fix the rounding\n\nIdle: billing-api',
   },
   'a session in neither mode': {
+    // Status files are ignored outside a group: these two do not show.
     others: TWO,
     text: 'No other session was active in the last 30 minutes.',
   },
@@ -195,20 +200,25 @@ test('/subs in a master with no sub-sessions says so, whatever subagents run', a
 
 test('/subs with the name of the master lists its subagent', async ($, on) => {
   await opened($, on, 'a registered master', { others: TWO, agents: [EXPLORE] })
-  // Two spaces before a line break: the answer is drawn as markdown.
   expect((await run($, 'subs', 'platform')).text).toBe(
     '★ platform: idle  \nFolder: D:/code/shop\n\nNo task list yet\n\nSubagents:  \n• Look around: working',
   )
   expect((await run($, 'subs', 'Look around')).text).toBe('No session called "Look around" in this group.')
 })
 
-// ---------- the diagram ----------
+// ---------- the pane ----------
+
+type Ui = Awaited<ReturnType<typeof mount>>
+const drawingOf = async (ui: Ui) => (await ui.findAll({ type: 'Svg' })).find(one => one.props.isInteractive)?.props
+const nodeButtons = async (ui: Ui) =>
+  (await ui.findAll({ type: 'Button' })).map(one => one.key ?? '').filter(key => key.startsWith('node:')).sort()
+const textsOf = async (ui: Ui) => (await ui.findAll({ type: 'Text' })).map(one => one.text)
 
 test('the diagram of a master draws its sub-sessions alone; its subagent shows in the details', async ($, on) => {
   await opened($, on, 'a registered master', { others: TWO, agents: [EXPLORE] })
   const ui = await mount($)
 
-  const drawing = (await ui.findAll({ type: 'Svg' })).find(one => one.props.isInteractive)?.props
+  const drawing = await drawingOf(ui)
   expect(drawing?.alt).toBe(
     'Session group. Master platform, this session: Idle. billing-api: Working, 1 of 3 steps done. web-app: Idle.',
   )
@@ -220,14 +230,58 @@ test('the diagram of a master draws its sub-sessions alone; its subagent shows i
   ])
   expect(source.match(/<line class="[a-z ]+"/g)).toEqual(['<line class="link"', '<line class="link"'])
   expect(source).not.toContain('Look around')
-  const buttons = (await ui.findAll({ type: 'Button' })).map(one => one.key ?? '')
-  expect(buttons.filter(key => key.startsWith('node:')).sort()).toEqual(['node:billing', 'node:conversation-1', 'node:web'])
-  const texts = async () => (await ui.findAll({ type: 'Text' })).map(one => one.text)
-  expect(await texts()).toContain('1 working, 0 waiting, 1 idle')
+  expect(await nodeButtons(ui)).toEqual(['node:billing', 'node:conversation-1', 'node:web'])
+  expect(await textsOf(ui)).toContain('1 working, 0 waiting, 1 idle')
 
   await ui.press({ key: 'node:conversation-1' })
-  const details = await texts()
+  const details = await textsOf(ui)
   expect(details.slice(details.indexOf('Subagents'))).toEqual(['Subagents', 'Look around', 'Working', 'Context', 'Not measured yet'])
+  await ui.unmount()
+})
+
+test('the diagram of a sub-session draws the sessions alone; its subagent shows in its own details', async ($, on) => {
+  await opened($, on, 'a sub-session', { others: AROUND, agents: [EXPLORE] })
+  const ui = await mount($)
+
+  const drawing = await drawingOf(ui)
+  expect(drawing?.alt).toBe(
+    'Session group. Master platform: Idle. billing-api, this session: Idle. search: Working, 1 of 3 steps done.',
+  )
+  const source = String(drawing?.source)
+  expect(source.match(/<g class="node [a-z]+">/g)).toEqual([
+    '<g class="node master">',
+    '<g class="node idle">',
+    '<g class="node working">',
+  ])
+  expect(source.match(/<line class="[a-z ]+"/g)).toEqual(['<line class="link"', '<line class="link"'])
+  expect(source).not.toContain('Look around')
+  expect(await nodeButtons(ui)).toEqual(['node:conversation-1', 'node:master-conversation', 'node:search'])
+  expect(await textsOf(ui)).toContain('1 working, 0 waiting, 1 idle')
+
+  await ui.press({ key: 'node:conversation-1' })
+  const details = await textsOf(ui)
+  expect(details.slice(details.indexOf('Subagents'))).toEqual(['Subagents', 'Look around', 'Working', 'Context', 'Not measured yet'])
+  await ui.unmount()
+})
+
+test('the pane of a session in neither mode is a list, with its subagent under its own heading', async ($, on) => {
+  await opened($, on, 'a session in neither mode', { others: TWO, agents: [EXPLORE] })
+  // The pane does not open by itself here: /subs opens it, and reads its list.
+  await run($, 'subs')
+  const ui = await mount($)
+
+  expect(await drawingOf(ui)).toBe(undefined)
+  expect(await nodeButtons(ui)).toEqual([])
+  expect(await textsOf(ui)).toEqual([
+    'Active in the last 30 minutes · 0',
+    'No other session was active. Register a master with /master-session:master-session to follow a group here.',
+    'Subagents · 1',
+    'Look around',
+    // The state is a coloured text inside another.
+    'Working',
+    'Working',
+    'No task list yet',
+  ])
   await ui.unmount()
 })
 
