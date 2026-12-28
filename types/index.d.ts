@@ -55,6 +55,17 @@ export type LiveMessage = {
   takenAt?: number
 }
 
+/** The agents of the master agent mode, dispatched as `master-session:<type>`. */
+export type AgentType =
+  | 'explorer'
+  | 'analyst'
+  | 'planner'
+  | 'implementer'
+  | 'tester'
+  | 'reviewer'
+  | 'docs-writer'
+  | 'git-agent'
+
 /** The status record a session publishes: no message text, no file contents. */
 export type LiveStatus = {
   v: 1

@@ -1,0 +1,477 @@
+import { expect, test } from 'claude-code/testing'
+
+import { TYPES, agentVerdict, isCodeHost, isTestFile, masterVerdict, typeOf, type AgentAt, type MasterAt } from '../hooks/crew-guard'
+import type { AgentType } from '../types'
+
+type Input = Record<string, unknown>
+type Call = [tool: string, input: Input]
+
+const SHOP = 'D:/work/shop'
+const REQUEST = `${SHOP}/docs/master-agent/2026-12-29-a`
+const UUID = 'mcp__0b7e3c52-3f0e-4d53-9d3a-0d6c2f1f7a11__'
+const MASTER: MasterAt = { cwd: SHOP, home: 'C:/Users/me', ownMaster: 'local_owner', agents: ['a1b2c3', 'refunds'] }
+const AGENT: AgentAt = { cwd: SHOP, home: 'C:/Users/me', folder: SHOP, report: `${REQUEST}/01-explorer.md` }
+
+const bash = (command: string): Call => ['Bash', { command }]
+const write = (file_path: string): Call => ['Write', { file_path, content: '' }]
+const edit = (file_path: string): Call => ['Edit', { file_path, old_string: 'a', new_string: 'b' }]
+const show = ([tool, input]: Call) => `${tool} ${JSON.stringify(input)}`
+
+// ---------- the master ----------
+
+/** The calls whose answer isn't the expected one, so that a failure names them. */
+function wrongForMaster(expected: 'allowed' | 'refused', calls: Call[]): string[] {
+  return calls
+    .filter(([tool, input]) => {
+      const verdict = masterVerdict(tool, input, MASTER)
+      return expected === 'allowed' ? verdict !== null : !verdict?.startsWith('Master agent: ')
+    })
+    .map(show)
+}
+
+const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
+  {
+    name: 'reads, writes and edits Markdown anywhere, its plan included',
+    allowed: ['README.md', 'docs/x/00-plan.md', `${REQUEST}/00-plan.md`, '~/.claude/projects/p/memory/x.md', 'D:\\other\\A.MD'].flatMap(
+      path => [['Read', { file_path: path }] as Call, write(path), edit(path)],
+    ),
+  },
+  {
+    name: "reads an agent's handover file but doesn't change it",
+    allowed: [['Read', { file_path: `${REQUEST}/01-explorer.md` }]],
+    refused: [
+      write('docs/master-agent/2026-12-29-a/01-explorer.md'),
+      edit(`${REQUEST}/01-explorer.md`),
+      edit('docs\\master-agent\\2026-12-29-a\\01-explorer.md'),
+      edit('/d/WORK/shop/docs/master-agent/2026-12-29-a/00-plan.md/../01-explorer.md'),
+    ],
+  },
+  {
+    name: 'opens and changes no other file',
+    refused: [
+      ...['notes.txt', 'a.pdf', 'a.png', 'src/a.ts', 'Dockerfile', 'docs', 'docs/a.md/../../src/a.ts'].map(
+        (file_path): Call => ['Read', { file_path }],
+      ),
+      ['Read', {}],
+      edit('src/a.ts'),
+      edit('notes.txt'),
+      write('src/a.ts'),
+      ['MultiEdit', { file_path: 'a.md', edits: [{ file_path: 'src/a.ts' }] }],
+      ['NotebookEdit', { notebook_path: 'a.ipynb', new_source: '' }],
+    ],
+  },
+  {
+    name: 'searches Markdown only',
+    allowed: [
+      ['Grep', { pattern: 'x', glob: '*.md' }],
+      ['Grep', { pattern: 'x', glob: '**/*.md' }],
+      ['Grep', { pattern: 'x', glob: '**/{README,GUIDE}.md' }],
+      ['Grep', { pattern: 'x', type: 'md' }],
+      ['Grep', { pattern: 'x', path: 'docs/a.md' }],
+      ['Grep', { pattern: 'x', path: 'docs', glob: '*.md' }],
+      ['Glob', { pattern: '**/*.md' }],
+      ['Glob', { pattern: 'docs/master-agent/**/*.md' }],
+    ],
+    refused: [
+      ['Grep', { pattern: 'x' }],
+      ['Grep', { pattern: 'x', path: 'docs' }],
+      ['Grep', { pattern: 'x', glob: '*.ts' }],
+      ['Grep', { pattern: 'x', glob: '{*.ts,*.md}' }],
+      ['Grep', { pattern: 'x', glob: '*.ts *.md' }],
+      ['Grep', { pattern: 'x', glob: '*.ts,*.md' }],
+      ['Grep', { pattern: 'x', glob: '!*.md' }],
+      ['Grep', { pattern: 'x', glob: '*.ts', type: 'md' }],
+      ['Grep', { pattern: 'x', path: 'src/a.ts', glob: '*.md' }],
+      ['Grep', { pattern: 'x', path: 'src/a.ts', type: 'md' }],
+      ['Glob', { pattern: '**/*' }],
+      ['Glob', { pattern: 'src/**' }],
+      ['Glob', { pattern: '*.{md,ts}' }],
+      ['Glob', {}],
+      ['LSP', { operation: 'hover' }],
+    ],
+  },
+  {
+    name: 'runs nothing',
+    allowed: [
+      ['mcp__terminal__read_terminal', {}],
+      ['mcp__Claude_Browser__preview_start', { url: 'https://example.com' }],
+    ],
+    refused: [
+      bash('ls'),
+      bash('echo hi'),
+      bash('git status'),
+      ['PowerShell', { command: 'ls' }],
+      ['Monitor', { command: 'tail -f a.log' }],
+      ['mcp__terminal__run_in_terminal', { command: 'ls' }],
+      ['mcp__terminal__open_terminal_tab', {}],
+      ['mcp__Claude_Browser__preview_start', { name: 'web' }],
+    ],
+  },
+  {
+    name: 'starts its own eight types and nothing else',
+    allowed: TYPES.map((type): Call => ['Agent', { subagent_type: `master-session:${type}`, prompt: 'x' }]),
+    refused: [
+      ['Agent', { subagent_type: 'Explore', prompt: 'x' }],
+      ['Agent', { subagent_type: 'tester', prompt: 'x' }],
+      ['Agent', { prompt: 'x' }],
+      ['Agent', { subagent_type: 'master-session:tester', isolation: 'remote', prompt: 'x' }],
+      ['Workflow', { script: 'x' }],
+    ],
+  },
+  {
+    name: 'writes to its agents and its own master only',
+    allowed: [
+      ['SendMessage', { to: 'a1b2c3', message: 'x' }],
+      ['SendMessage', { to: 'refunds', message: 'x' }],
+      ['SendMessage', { to: 'local_owner', message: 'x' }],
+      ['mcp__ccd_session_mgmt__send_message', { session_id: 'local_owner', message: 'x' }],
+    ],
+    refused: [
+      ['SendMessage', { to: 'local_other', message: 'x' }],
+      ['SendMessage', { message: 'x' }],
+      ['mcp__ccd_session_mgmt__send_message', { session_id: 'local_other', message: 'x' }],
+      ['mcp__ccd_session__start_session', { title: 'x' }],
+      ['mcp__ccd_session__hand_off_to_session', { title: 'x' }],
+      ['EnterWorktree', {}],
+    ],
+  },
+  {
+    name: 'loads its own skill but turns no mode on or off',
+    allowed: [
+      ['Skill', { skill: 'master-session:master-agent' }],
+      ['Skill', { skill: 'master-session:master-agent', args: ' ' }],
+      ['Skill', { skill: 'pdf', args: 'a.pdf' }],
+    ],
+    refused: [
+      ['Skill', { skill: 'master-session:master-agent', args: 'off' }],
+      ['Skill', { skill: 'master-session:master-session', args: 'off' }],
+      ['Skill', { skill: 'master-session:master-session', args: 'on' }],
+      ['Skill', { skill: 'master-session:master-session' }],
+    ],
+  },
+  {
+    name: 'uses tools that touch no code, and no code host',
+    allowed: [
+      ['AskUserQuestion', { questions: [] }],
+      ['TaskStop', { task_id: 'a1b2c3' }],
+      ['TaskCreate', { subject: 'x' }],
+      ['ToolSearch', { query: 'x' }],
+      [`${UUID}getJiraIssue`, {}],
+      [`${UUID}slack_send_message`, {}],
+    ],
+    refused: [
+      ['mcp__github__get_commit', {}],
+      [`${UUID}get_file_contents`, {}],
+      ['mcp__gitlab__list_merge_requests', {}],
+    ],
+  },
+]
+
+for (const { name, allowed = [], refused = [] } of MASTER_ROWS) {
+  test(`the master ${name}`, () => {
+    expect(wrongForMaster('allowed', allowed)).toEqual([])
+    expect(wrongForMaster('refused', refused)).toEqual([])
+  })
+}
+
+test('a master without a master of its own writes to its agents only', () => {
+  const at = { ...MASTER, ownMaster: null }
+  expect(masterVerdict('SendMessage', { to: 'refunds' }, at)).toBe(null)
+  expect(masterVerdict('SendMessage', { to: 'local_owner' }, at)?.startsWith('Master agent: ')).toBe(true)
+  expect(masterVerdict('mcp__ccd_session_mgmt__send_message', {}, at)?.startsWith('Master agent: ')).toBe(true)
+})
+
+test('the master may search a folder of its own whose name has a dot', () => {
+  const at = { ...MASTER, cwd: 'D:/work/shop.web' }
+  expect(masterVerdict('Grep', { pattern: 'x', path: 'D:/work/shop.web', glob: '*.md' }, at)).toBe(null)
+})
+
+test("the master's refusals say which agent does it instead", () => {
+  const reason = ([tool, input]: Call) => masterVerdict(tool, input, MASTER) ?? ''
+  expect(reason(['Read', { file_path: 'src/a.ts' }])).toMatch(/explorer.*analyst/)
+  expect(reason(edit('src/a.ts'))).toMatch(/implementer/)
+  expect(reason(bash('npm test'))).toMatch(/implementer.*tester.*git agent/)
+  expect(reason(['mcp__github__get_commit', {}])).toMatch(/git agent/)
+})
+
+// ---------- the agents ----------
+
+/** The types for which the call isn't answered as expected. */
+function wrongTypes([tool, input]: Call, allowedFor: readonly AgentType[], at: AgentAt = AGENT): string[] {
+  return TYPES.filter(type => {
+    const verdict = agentVerdict(type, tool, input, at)
+    return allowedFor.includes(type) ? verdict !== null : !verdict?.startsWith('Master agent: ')
+  }).map(type => `${type}: ${show([tool, input])}`)
+}
+
+const ALL = TYPES
+const NONE: AgentType[] = []
+const CODERS: AgentType[] = ['implementer', 'tester']
+const OTHER = 'D:/work/other'
+
+const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[] }[] = [
+  { name: 'write their own handover file', calls: [write(AGENT.report), edit(AGENT.report)], allowedFor: ALL },
+  {
+    name: 'write no other handover file and not the plan',
+    calls: [write(`${REQUEST}/02-analyst.md`), edit(`${REQUEST}/00-plan.md`), write(`${OTHER}/docs/master-agent/2026-12-29-b/01-tester.md`)],
+    allowedFor: NONE,
+  },
+  { name: 'change code only as implementer', calls: [edit('src/a.ts'), edit(`${OTHER}/src/a.ts`)], allowedFor: ['implementer'] },
+  { name: 'change tests as implementer or tester', calls: [edit('tests/a.test.ts'), write('src/ShopTest.java')], allowedFor: CODERS },
+  { name: 'change tests in another folder only as implementer', calls: [edit(`${OTHER}/tests/a.test.ts`)], allowedFor: ['implementer'] },
+  {
+    name: 'change docs as implementer or docs writer, in any folder',
+    calls: ['README.md', 'notes.txt', `${OTHER}/README.md`, `${OTHER}/notes.txt`].map(edit),
+    allowedFor: ['implementer', 'docs-writer'],
+  },
+  {
+    name: 'edit nothing when one of the files is not theirs',
+    calls: [['MultiEdit', { file_path: AGENT.report, edits: [{ file_path: `${REQUEST}/02-analyst.md` }] }]],
+    allowedFor: NONE,
+  },
+  {
+    name: 'look with git',
+    calls: [
+      'git log -3',
+      'git -C ../x diff',
+      'cd x && git status',
+      'git --no-pager show HEAD~2:src/a.ts',
+      'git --git-dir=../x/.git blame a.ts',
+      'git ls-files; git log @{u}..HEAD',
+      'git log --author="a <a@b.c>" --format="%h > %s"',
+      'bash -c "git log"',
+      'GIT_PAGER=cat git diff',
+      'git log 2>&1',
+      'git log 2>/dev/null',
+      'git log 2>$null',
+    ].map(bash),
+    allowedFor: ALL,
+  },
+  {
+    name: 'change something in git only as git agent',
+    calls: [
+      'git commit -m x',
+      'git push',
+      'git -C ../x push',
+      'git --no-pager -c user.name=log commit -m x',
+      'cd x && git push',
+      'bash -c "git push"',
+      'bash -lc "cd x && git push"',
+      'powershell -ExecutionPolicy Bypass -Command "git push"',
+      'eval "git push"',
+      'timeout 60 git push',
+      'git \\\n  push',
+      '"C:/Program Files/Git/bin/git.exe" push',
+      'git log "$(git push)"',
+      'git branch -D x',
+    ].map(bash),
+    allowedFor: ['git-agent'],
+  },
+  { name: 'send git output to a file only with a full shell', calls: [bash('git diff > a.txt'), bash('git log 2>&1 >> a.txt')], allowedFor: CODERS },
+  {
+    name: 'never let git write a file or run a program of its own',
+    calls: [
+      'git log --output=a',
+      'git diff --output a',
+      'git show --ext-diff',
+      'git -c alias.x=!sh x',
+      "git -c 'alias.x=!sh' x",
+      'git --config-env=alias.x=CMD x',
+    ].map(bash),
+    allowedFor: NONE,
+  },
+  {
+    name: 'run other commands only with a full shell',
+    calls: [
+      'npm test',
+      './gradlew build',
+      'cat a.ts',
+      'git log | sh',
+      'git log | head -5',
+      'git log & npm test',
+      'git log "$(npm test)"',
+      'git log $(npm test)',
+      'bash build.sh',
+      'bash build.sh -c "git log"',
+    ].map(bash),
+    allowedFor: CODERS,
+  },
+  {
+    name: 'put something before git only when they do more than look',
+    calls: [bash('GIT_EXTERNAL_DIFF=./x git diff'), bash('git ls-files | xargs git log')],
+    allowedFor: [...CODERS, 'git-agent'],
+  },
+  {
+    name: 'are judged the same in every shell',
+    calls: [
+      ['PowerShell', { command: 'npm test' }],
+      ['Monitor', { command: 'npm test' }],
+      ['mcp__terminal__run_in_terminal', { command: 'npm test' }],
+      ['mcp__Claude_Browser__preview_start', { name: 'web' }],
+    ],
+    allowedFor: CODERS,
+  },
+  { name: 'look at a pull request', calls: [bash('gh pr view 1'), bash('glab mr list')], allowedFor: [...CODERS, 'git-agent'] },
+  { name: 'act on a pull request only as git agent', calls: [bash('gh pr merge 1'), bash('glab mr approve 1')], allowedFor: ['git-agent'] },
+  {
+    name: 'use a code host or make a worktree only as git agent',
+    calls: [['mcp__github__get_commit', {}], [`${UUID}merge_pull_request`, {}], ['EnterWorktree', {}]],
+    allowedFor: ['git-agent'],
+  },
+  {
+    name: 'read and search everything, plan their steps and hand in',
+    calls: [
+      ['Read', { file_path: 'src/a.ts' }],
+      ['Grep', { pattern: 'x' }],
+      ['Glob', { pattern: '**/*' }],
+      ['ToolSearch', { query: 'x' }],
+      ['TaskCreate', { subject: 'x' }],
+      ['TodoWrite', { todos: [] }],
+      ['SubagentHandback', { message: 'x' }],
+      ['Skill', { skill: 'pdf' }],
+      [`${UUID}getJiraIssue`, {}],
+      ['mcp__Claude_Browser__preview_start', { url: 'https://example.com' }],
+    ],
+    allowedFor: ALL,
+  },
+  {
+    name: 'start nobody, ask nobody and write to nobody',
+    calls: [
+      ['Agent', { subagent_type: 'master-session:tester', prompt: 'x' }],
+      ['Workflow', { script: 'x' }],
+      ['AskUserQuestion', { questions: [] }],
+      ['SendMessage', { to: 'main', message: 'x' }],
+      ['mcp__ccd_session_mgmt__send_message', { session_id: 'local_owner', message: 'x' }],
+      ['mcp__ccd_session__start_session', { title: 'x' }],
+      ['mcp__ccd_session__hand_off_to_session', { title: 'x' }],
+      ['Skill', { skill: 'master-session:master-agent' }],
+      ['Skill', { skill: 'master-session:master-session', args: 'off' }],
+      ['Skill', { skill: 'master-agent' }],
+    ],
+    allowedFor: NONE,
+  },
+  {
+    name: "leave the modes' own lists alone",
+    calls: [
+      edit('~/.claude/master-agents.txt'),
+      write('C:\\Users\\me\\.claude\\master-sessions.txt'),
+      bash('echo > ~/.claude/master-agents.txt'),
+      bash('git log -- ~/.claude/master-sessions.txt'),
+    ],
+    allowedFor: NONE,
+  },
+]
+
+for (const { name, calls, allowedFor } of AGENT_ROWS) {
+  test(`agents ${name}`, () => {
+    expect(calls.flatMap(call => wrongTypes(call, allowedFor))).toEqual([])
+  })
+}
+
+test('the git agent commits with a message of several lines', () => {
+  const message = 'Don\'t round "twice"\n\ngit push > later; npm test'
+  for (const command of [
+    `git commit -m "$(cat <<'EOF'\n${message}\nEOF\n)"`,
+    `git commit -F - <<'EOF'\n${message}\nEOF`,
+    `git commit -m @'\n${message}\n'@`,
+    'gh pr create \\\n  --title "Refunds" \\\n  --body "a > b"',
+    'git -c core.pager=cat stash drop stash@{0}',
+  ]) {
+    expect(agentVerdict('git-agent', 'Bash', { command }, AGENT)).toBe(null)
+  }
+})
+
+test('text written to a file is no command, but text given to a shell is', () => {
+  const verdict = (command: string) => agentVerdict('implementer', 'Bash', { command }, AGENT)
+  expect(verdict("cat > a.md <<'EOF'\ngit push\nEOF")).toBe(null)
+  expect(verdict("bash <<'EOF'\ngit push\nEOF")).toMatch(/git agent/)
+  expect(verdict("cat <<'EOF' | sh\ngit push\nEOF")).toMatch(/git agent/)
+  expect(verdict('cat <<EOF\n$(git push)\nEOF')).toMatch(/git agent/)
+  expect(verdict('powershell -enc ZwBpAHQA')).toMatch(/encoded/)
+})
+
+test("the agents' refusals say who does it instead", () => {
+  const reason = (type: AgentType, [tool, input]: Call) => agentVerdict(type, tool, input, AGENT) ?? ''
+  expect(reason('reviewer', edit('src/a.ts'))).toMatch(/implementer/)
+  expect(reason('tester', edit('src/a.ts'))).toMatch(/test files.*implementer/)
+  expect(reason('docs-writer', edit('src/a.ts'))).toMatch(/\.md.*implementer/)
+  expect(reason('implementer', bash('git push'))).toMatch(/git agent/)
+  expect(reason('explorer', bash('npm test'))).toMatch(/implementer.*tester/)
+  expect(reason('git-agent', bash('npm test'))).toMatch(/implementer.*tester/)
+  expect(reason('analyst', ['AskUserQuestion', {}])).toMatch(/handover file/)
+})
+
+test('an agent reaches its own handover file however it is spelled, and no other', () => {
+  const verdict = (file_path: string, at = AGENT) => agentVerdict('explorer', 'Write', { file_path }, at)
+  for (const path of [
+    'docs\\master-agent\\2026-12-29-a\\01-explorer.md',
+    '/d/work/shop/docs/master-agent/2026-12-29-a/01-explorer.md',
+    'D:/WORK/shop/docs/x/../master-agent/2026-12-29-a/01-explorer.md',
+  ]) {
+    expect(verdict(path)).toBe(null)
+  }
+  expect(verdict(`${REQUEST}/01-explorer.md/../02-analyst.md`)).toMatch(/own handover file/)
+  expect(verdict(AGENT.report, { ...AGENT, report: '' })).toMatch(/own handover file/)
+  // Where names differ by case, another case is another file.
+  const linux = { cwd: '/srv/shop', folder: '/srv/shop', report: '/srv/shop/docs/master-agent/a/01-explorer.md' }
+  expect(verdict('docs/master-agent/a/01-explorer.md', linux)).toBe(null)
+  expect(verdict('docs/master-agent/a/01-Explorer.md', linux)).toMatch(/own handover file/)
+})
+
+// ---------- names ----------
+
+test('a type is known by the name of the plugin and its own', () => {
+  expect(TYPES).toEqual(['explorer', 'analyst', 'planner', 'implementer', 'tester', 'reviewer', 'docs-writer', 'git-agent'])
+  expect(typeOf('master-session:tester')).toBe('tester')
+  expect(typeOf('master-session:git-agent')).toBe('git-agent')
+  for (const other of ['tester', 'other:tester', 'master-session:Explore', 'master-session:', '']) expect(typeOf(other)).toBe(null)
+})
+
+test('test files are known by folder or name, below the folder of the work', () => {
+  const inShop = (path: string) => isTestFile(path, SHOP)
+  const tests = [
+    'tests/a.ts',
+    'src/__tests__/a.ts',
+    'src/test/java/A.java',
+    'Shop.Tests/A.cs',
+    'a.test.tsx',
+    'a.spec.js',
+    'test_a.py',
+    'conftest.py',
+    'a_test.go',
+    'a_spec.rb',
+    'ATest.java',
+    'ATests.swift',
+    'e2e/a.ts',
+    '__snapshots__/a.snap',
+    'src\\ATest.java',
+    `${SHOP}/tests/a.ts`,
+  ]
+  const others = [
+    'src/a.ts',
+    'src/latest.java',
+    'src/contest.py',
+    'src/attestation/a.ts',
+    'tests/../src/a.ts',
+    'tests',
+    `${OTHER}/tests/a.ts`,
+  ]
+  expect(tests.filter(path => !inShop(path))).toEqual([])
+  expect(others.filter(inShop)).toEqual([])
+  expect(isTestFile('D:/test/shop/src/a.ts', 'D:/test/shop')).toBe(false)
+  expect(isTestFile('D:/test/shop/test/a.ts', 'D:/test/shop')).toBe(true)
+})
+
+test("a code host is known by its server or by its tools' names", () => {
+  const hosts = [
+    'mcp__github__create_branch',
+    'mcp__plugin_gitlab_gitlab__search',
+    'mcp__bitbucket__anything',
+    `${UUID}get_commit`,
+    `${UUID}pull_request_read`,
+    `${UUID}create_merge_request`,
+  ]
+  const others = [`${UUID}create_branch`, `${UUID}getJiraIssue`, 'mcp__linear__list_issues', 'mcp__figma__get_metadata', 'get_commit', 'Read']
+  expect(hosts.filter(tool => !isCodeHost(tool))).toEqual([])
+  expect(others.filter(isCodeHost)).toEqual([])
+})

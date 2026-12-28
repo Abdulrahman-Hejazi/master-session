@@ -209,7 +209,7 @@ const PREFIX_WORDS = new Set([
   'timeout', 'nice', 'npx', 'bunx', 'uvx', 'pipx', '!', '{', '&',
 ])
 /** Shells and `eval`: the command they run is in their arguments. */
-const WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell', 'cmd', 'eval', 'iex', 'invoke-expression'])
+export const WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'pwsh', 'powershell', 'cmd', 'eval', 'iex', 'invoke-expression'])
 /** The registry of masters and the settings that load the plugin: only the user changes them. */
 const REGISTRY_FILE =
   /master-sessions\.txt|settings(\.local)?\.json|\.claude[\\/]+plugins|\bplugins?\s+(disable|uninstall|remove|rm)\b/i
@@ -274,7 +274,7 @@ export function segments(command: string): string[][] {
 }
 
 /** The tool a segment runs: its first real word, as a bare lower-case name. */
-function toolOf(words: string[], vars: Map<string, string>): { tool: string; at: number } {
+export function toolOf(words: string[], vars: Map<string, string>): { tool: string; at: number } {
   let at = 0
   let afterPrefix = false
   for (; at < words.length; at++) {
@@ -305,7 +305,7 @@ function toolOf(words: string[], vars: Map<string, string>): { tool: string; at:
 }
 
 /** `$gh = "C:/…/gh.exe"` or `GH=/usr/bin/gh`: variables naming a tool. */
-function toolVariables(command: string): Map<string, string> {
+export function toolVariables(command: string): Map<string, string> {
   const vars = new Map<string, string>()
   for (const match of command.matchAll(/\$?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*["']?([^"'\n;]+?\.(?:exe|cmd))["']?(?=\s|;|$)/gi)) {
     vars.set((match[1] ?? '').toLowerCase(), match[2] ?? '')
