@@ -45,9 +45,12 @@ export function formatCrew(entries: Map<string, Entry>): string {
 async function readCrew($: EngineInterface) {
   const path = `${await configDir($)}/master-agents.txt`
   const today = dayOf(await $.clock.now())
-  const text = await $.fs.read(path).catch((error: { message?: string }) => {
-    // The engine ends the message for a missing file with this, and no other.
+  const text = await $.fs.read(path).catch(async (error: { message?: string }) => {
+    // Claude Code 2.1.358 was seen to end the message for a missing file with this, which its types
+    // promise for `fs.stat` alone. `fs.exists` answers for a version that words it differently.
     if (/\bENOENT$/.test(error.message ?? '')) return ''
+    const isThere = await (async () => $.fs.exists(path))().catch(() => true)
+    if (!isThere) return ''
     throw error
   })
 
@@ -101,17 +104,23 @@ export function readChoice(answer: string): AgentMode | null {
   return CHOICES.find(({ label }) => label === answer.trim())?.mode ?? null
 }
 
-/** What the user picked or typed in the box; '' when it was refused, failed or was left without an answer. */
+type BoxResult = { answers?: Record<string, unknown>; afkTimeoutMs?: number; followUp?: boolean }
+
+/** What the user picked or typed in the box; '' when it was refused, failed, closed by itself
+ *  (`afkTimeoutMs`), was left without an answer, or they asked for other questions (`followUp`). */
 function answerIn(outcome: { result?: unknown; isError?: boolean }): string {
   if (outcome.isError) return ''
-  const { answers } = (outcome.result ?? {}) as { answers?: Record<string, unknown> }
+  const { answers, afkTimeoutMs, followUp } = (outcome.result ?? {}) as BoxResult
+  if (afkTimeoutMs !== undefined || followUp) return ''
   const answer = answers?.[QUESTION]
 
   return typeof answer === 'string' ? answer : ''
 }
 
 /** Asks the user how agents work here and saves the choice. Null, with nothing
- *  saved, when they chose neither; rejects when the choice can't be saved. */
+ *  saved, when they chose neither, or when the mode is off by the time they
+ *  answer. Rejects before asking when the list can't be read, and after it when
+ *  the choice can't be saved. */
 export async function askMode($: EngineInterface): Promise<AgentMode | null> {
   const current = await crewMode($)
   const options = CHOICES.map(({ mode, label, description }) => ({
@@ -122,7 +131,8 @@ export async function askMode($: EngineInterface): Promise<AgentMode | null> {
     .call({ tool: 'AskUserQuestion', questions: [{ question: QUESTION, header: 'Agents', multiSelect: false, options }] })
     .then(answerIn, () => '')
   const choice = readChoice(answer)
-  if (choice) await setCrewMode($, choice)
+  if (!choice || !(await crewMode($))) return null
+  await setCrewMode($, choice)
 
   return choice
 }

@@ -50,6 +50,8 @@ function host(on: On) {
     /** What reading, or writing, the list fails with. */
     readError: '',
     writeError: '',
+    /** What the engine says to whether the list exists. */
+    exists: async (): Promise<boolean> => disk.files.has(list),
     /** Every call of a tool. */
     asked: [] as unknown[],
     /** What the box does, given what the user picks or types. */
@@ -66,6 +68,7 @@ function host(on: On) {
         if (at.readError && slashes(path) === list) throw new Error(at.readError)
         return disk.read(path)
       },
+      exists: async () => at.exists(),
       write: async (path: string, text: string) => {
         if (at.writeError) throw new Error(at.writeError)
         at.writes.push(slashes(path))
@@ -156,23 +159,41 @@ test("another session's mode is not this one's", async (_, on) => {
   expect(await crewMode($)).toBe(null)
 })
 
-test('a list that is there but cannot be read is an error, and is not written over', async (_, on) => {
-  const { $, at } = host(on)
-  at.put(at.line(OTHER, 'keep'))
-  at.readError = 'master-session: $.fs.read(C:\\cfg\\master-agents.txt) failed: EBUSY'
+const isGone = async () => false
+const isThere = async () => true
+const isUnsaid = async () => {
+  throw new Error('refused')
+}
 
-  await expect(crewMode($)).rejects.toThrow('EBUSY')
-  await expect(setCrewMode($, 'keep')).rejects.toThrow('EBUSY')
-  await expect(renewCrewMode($)).rejects.toThrow('EBUSY')
-  expect(at.writes).toEqual([])
-})
+for (const [name, readError, exists] of [
+  ['only the end of the error says so', 'master-session: $.fs.read(C:\\cfg\\master-agents.txt) failed: ENOENT', isUnsaid],
+  ['only asking whether it exists says so', 'no such file', isGone],
+] as const) {
+  test(`a list is missing when ${name}`, async (_, on) => {
+    const { $, at } = host(on)
+    at.readError = readError
+    at.exists = exists
 
-test('a missing list is told by the end of the error the engine gives', async (_, on) => {
-  const { $, at } = host(on)
-  at.readError = 'master-session: $.fs.read(C:\\cfg\\master-agents.txt) failed: ENOENT'
+    expect(await crewMode($)).toBe(null)
+    await setCrewMode($, 'ask')
+    expect(at.text()).toBe(at.line(at.own, 'ask'))
+  })
+}
 
-  expect(await crewMode($)).toBe(null)
-})
+for (const [name, exists] of [['that exists', isThere], ['of which nobody can say whether it exists', isUnsaid]] as const) {
+  test(`a list ${name} but cannot be read is an error, and is not written over`, async (_, on) => {
+    const { $, at } = host(on)
+    at.put(at.line(OTHER, 'keep'))
+    at.readError = 'the file is locked'
+    at.exists = exists
+
+    for (const run of [crewMode, renewCrewMode, askMode, ($: EngineInterface) => setCrewMode($, 'keep')]) {
+      await expect(run($)).rejects.toThrow('the file is locked')
+    }
+    expect(at.asked).toEqual([])
+    expect(at.writes).toEqual([])
+  })
+}
 
 // ---------- turning it on and off ----------
 
@@ -286,6 +307,8 @@ for (const [name, answer] of [
   ['answered with an error', async () => ({ isError: true, result: 'The user dismissed the box', text: 'dismissed' })],
   ['answered with an error that has no result', async () => ({ isError: true, result: undefined })],
   ['answered with an error beside a label', async () => ({ isError: true, result: { answers: { [QUESTION]: 'Per task' } } })],
+  ['closed by itself', async () => ({ result: { answers: { [QUESTION]: 'Per task' }, afkTimeoutMs: 60_000 } })],
+  ['answered with a wish for other questions', async () => ({ result: { answers: { [QUESTION]: 'Per task' }, followUp: true } })],
   ['left without an answer', async () => ({ result: { questions: [], answers: {} } })],
   ['answered without answers', async () => ({ result: { questions: [] } })],
   ['answered with something else than text', async () => ({ result: { answers: { [QUESTION]: ['Keep them'] } } })],
@@ -307,6 +330,26 @@ for (const [name, answer] of [
     expect(at.writes).toEqual([])
   })
 }
+
+test('a pick does not turn the mode back on when it was turned off meanwhile', async (_, on) => {
+  const { $, at } = host(on)
+  at.put(at.line(at.own, 'ask'), at.line(OTHER, 'keep'))
+  at.answer = async () => {
+    await setCrewMode($, null)
+    return { result: { answers: { [QUESTION]: 'Keep them' } } }
+  }
+
+  expect(await askMode($)).toBe(null)
+  expect(at.text()).toBe(at.line(OTHER, 'keep'))
+})
+
+test('in a session that is not on the list a pick saves nothing', async (_, on) => {
+  const { $, at } = host(on)
+  at.pick('Keep them')
+
+  expect(await askMode($)).toBe(null)
+  expect(at.writes).toEqual([])
+})
 
 test('a choice that cannot be saved is an error', async (_, on) => {
   const { $, at } = host(on)
