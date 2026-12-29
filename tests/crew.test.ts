@@ -1249,6 +1249,35 @@ test('an agent at work is still known when the state cannot be written at the /c
   expect(await at.stop()).toEqual({ block: REMINDER(at.path(report)) })
 })
 
+test('an agent that another copy of the module noted is kept through a /clear', async (_, on) => {
+  const { at } = await atWork(on)
+  const second = at.path(`${TOPIC}/02-explorer.md`)
+  // As the copy from before a reload does, with an agent whose start was under way.
+  const { state } = at.engine()
+  const kept = { plugin: 'master-session', key: 'crew' } as const
+  const { value } = (await state.get(kept)) as { value: { shape: string; value: Member[] } }
+  await state.set(kept, { ...value, value: [...value.value, { ...value.value[0], id: at.a2, report: second }] } as never)
+  await at.clear()
+
+  expect(await at.members()).toMatchObject([{ id: at.a1, isGone: true }, { id: at.a2, isGone: true, report: second }])
+  expect(await at.stop(at.a2)).toEqual({ block: REMINDER(second) })
+})
+
+test('agents that wait are left out when the state cannot be written at the /clear', async (_, on) => {
+  const { at } = await waitingAgent(on)
+  await at.spawn({ prompt: brief(`${TOPIC}/02-explorer.md`) }, at.a2)
+  await at.swap('clear', async () => {
+    at.fails = call => call === 'state'
+  })
+  expect(await at.members()).toMatchObject([{ id: at.a2, state: 'working', isGone: true }])
+  at.fails = () => false
+
+  expect((await at.spawn({ resume: { agentId: at.a1 } })).answer).toEqual({ deny: GONE })
+  at.write(`${TOPIC}/02-explorer.md`)
+  await at.report({ agentId: at.a2 })
+  expect(await at.members()).toMatchObject([{ id: at.a2, state: 'idle', isGone: true }])
+})
+
 test('a late event does not bring back an agent that a /clear left out', async (_, on) => {
   const { at } = await waitingAgent(on)
   await at.clear()

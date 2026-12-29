@@ -303,8 +303,8 @@ function commandVerdict(type: AgentType, raw: string, shell: Shell, around = NOT
   const script = readCommand(raw, shell)
   if (script !== null) return scriptVerdict(type, script, shell, around)
 
-  // A quote that doesn't close may hide what follows. With a full shell only git matters.
-  return isCoder(type) && !/\b(git|gh|glab)\b/i.test(raw) ? null : UNREADABLE
+  // A quote that doesn't close may hide what follows, and a code in `$'…'` a name. With a full shell only git matters.
+  return isCoder(type) && !/\b(git|gh|glab)\b|\$'[^']*\\/i.test(raw) ? null : UNREADABLE
 }
 
 const innerOf = (script: Script): Script[] => script.inner.flatMap(inner => [inner, ...innerOf(inner)])

@@ -27,8 +27,9 @@ const TO_NOWHERE = />>?[ \t]*(?:&\d+|&-|\/dev\/null|\$null|nul)(?=[\s;|&)`]|$)/i
 const BLOCK_COMMENT = /<#[\s\S]*?#>/y
 const HERE_STRING = /@(["'])[ \t]*\r?\n/y
 const NEW_LINE = /\r?\n/y
-const ANSI_ESCAPE = /\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3})|c([\s\S])|([\s\S]))/y
-const ANSI_LETTERS: Record<string, string> = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v' }
+/** `\c` takes a whole escape after it, but no quote that ends the text. */
+const ANSI_ESCAPE = /\\(?:x([\da-fA-F]{1,2}|\{)|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3})|c(\\[\s\S]|[^'\\])|([\s\S]))/y
+const ANSI_LETTERS: Record<string, string> = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', c: '\\c', e: '\x1b', E: '\x1b', f: '\f', v: '\v' }
 /** Without a bracket in it, `$((…))` is always a sum and runs nothing. */
 const SUM = /\$\(\([\w\s+\-*/%<>]*\)\)/y
 /** In PowerShell, what makes the `(…)` after it an argument: a word and a space, unless that word is its own. */
@@ -115,9 +116,12 @@ export function readCommand(source: string, shell: Shell): Script | null {
       }
       const [all, x, u, U, octal, control, letter] = matchAt(ANSI_ESCAPE) ?? [source[at] ?? '']
       const hex = x ?? u ?? U
-      const code = hex ? parseInt(hex, 16) : octal ? parseInt(octal, 8) : control ? control.charCodeAt(0) & 31 : null
-      if (code !== null) text += code > 0x10ffff ? '?' : String.fromCodePoint(code)
+      const code = hex ? parseInt(hex, 16) : octal ? parseInt(octal, 8) & 255 : control ? control.charCodeAt(0) & 31 : null
+      // Bash cuts the text at a NUL, and `\x{…}` is a spelling of its own: neither is read here.
+      if (code === 0 || hex === '{') isClosed = false
+      else if (code !== null) text += code > 0x10ffff ? '?' : String.fromCodePoint(code)
       else text += letter === undefined ? all : (ANSI_LETTERS[letter] ?? letter)
+      if (control?.[0] === '\\' && control[1] !== '\\') text += control[1]
       at += all.length
     }
     isClosed = false

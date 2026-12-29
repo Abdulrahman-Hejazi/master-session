@@ -65,17 +65,12 @@ const claimed = new Set<string>()
 /** Agents that were looked up and aren't members: null for another type than ours. */
 const strangers = new Map<string, AgentType | null>()
 
-/** The members as last written, for when the engine has emptied the state. */
+/** The members as last written, or as the last conversation left them, for when the engine has emptied the state. */
 let lastKnown: Member[] | undefined
 
 /** The mode's agents, in the order they started. */
 export async function members($: EngineInterface): Promise<Member[]> {
-  const all = await read($, crew)
-  if (all === null) return lastKnown ?? []
-  // Unknown only after a reload of the plugin.
-  lastKnown ??= all
-
-  return all
+  return (await read($, crew)) ?? lastKnown ?? []
 }
 
 /** Changes the members. `to` runs again when another event wrote meanwhile: its last run counts. */
@@ -187,11 +182,13 @@ async function forgetEarlier($: EngineInterface, isCleared: boolean) {
   // One that is starting will be noted as going, too.
   for (const one of starts) if (isEarlier(one.member)) one.member = { ...one.member, isGone: true }
   if (!all.some(isEarlier)) return
-  await write($, all =>
+  const left = (all: Member[]) =>
     all
       .filter(one => !isEarlier(one) || one.state === 'working')
-      .map(one => (isEarlier(one) ? { ...one, isGone: true } : one)),
-  )
+      .map(one => (isEarlier(one) ? { ...one, isGone: true } : one))
+  // Also when the state was emptied and can't be written now.
+  lastKnown = lastKnown && left(lastKnown)
+  await write($, left)
 }
 
 // ---------- handing out work ----------
@@ -487,7 +484,11 @@ export function hookCrew(on: Parameters<Register>[0]): void {
     // The state is emptied next, and agents at work go on.
     if (e.reason === 'clear' || e.reason === 'resume') {
       await members($)
-        .then(all => carryAgentWork($, all.filter(one => one.state === 'working').map(one => one.id)))
+        .then(all => {
+          // The state knows more after a reload: what the copy before it noted.
+          lastKnown = all
+          return carryAgentWork($, all.filter(one => one.state === 'working').map(one => one.id))
+        })
         .catch(() => undefined)
     }
 
