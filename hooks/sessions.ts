@@ -623,15 +623,27 @@ function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
   }
 }
 
+/** What master agent's agents at work had done as the last conversation ended: the engine then empties the state. */
+let carried: Record<string, AgentWork> = {}
+
 export async function agentWorkNow($: EngineInterface): Promise<Record<string, AgentWork>> {
-  return read($, agentWork)
+  return { ...carried, ...(await read($, agentWork)) }
+}
+
+/** What an agent has done so far, given what the state holds. */
+export const workOf = (all: Record<string, AgentWork>, id: string): AgentWork => all[id] ?? carried[id] ?? { files: [], plan: [] }
+
+/** Keeps the work of these agents through a /clear or a resume, and nobody else's. */
+export async function carryAgentWork($: EngineInterface, ids: string[]): Promise<void> {
+  const work = ids.length === 0 ? {} : await agentWorkNow($)
+  carried = Object.fromEntries(Object.entries(work).filter(([id]) => ids.includes(id)))
 }
 
 /** Gives a subagent this task list, and answers the one it had. */
 export async function swapPlan($: EngineInterface, id: string, plan: PlanStep[]): Promise<PlanStep[]> {
   const before = (await agentWorkNow($))[id]?.plan ?? []
   if (before.length > 0 || plan.length > 0) {
-    await update($, agentWork, all => ({ ...all, [id]: { files: all[id]?.files ?? [], plan } }))
+    await update($, agentWork, all => ({ ...all, [id]: { files: workOf(all, id).files, plan } }))
   }
 
   return before

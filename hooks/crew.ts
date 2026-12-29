@@ -1,7 +1,9 @@
 // The master agent mode's agents, from the brief that starts each one to the
 // handover file it ends with. What they may do meanwhile is in crew-guard.ts.
 //
-// Who is at work is kept in the state, which outlives a reload of the plugin.
+// Who is at work is kept in the state, which outlives a reload of the plugin,
+// and in this module, which outlives a /clear or a resume: there the engine
+// empties the state between session.end and SessionStart.
 // Every hook passes its event on when something in it fails, but for a choice
 // the user made that can't be saved: that refuses the start. Waiting on
 // another hook's promise is a hook's own time, and past its budget the engine
@@ -30,7 +32,7 @@ import {
 import { typeOf } from './crew-guard'
 import { MODE_TOLD, askMode, carryCrewMode, crewMode, modeNow, noteEnd, tellMode } from './crew-mode'
 import { norm } from './guard'
-import { swapPlan } from './sessions'
+import { carryAgentWork, swapPlan } from './sessions'
 
 export { briefVerdict, readBrief } from './crew-brief'
 
@@ -43,7 +45,7 @@ export const GONE_MS = 60_000
 /** Messages kept for each member. */
 const MESSAGES = 10
 
-const crew = atom({ plugin: 'master-session', key: 'crew' } as const, [], {
+const crew = atom({ plugin: 'master-session', key: 'crew' } as const, null, {
   shape: 'crew-2',
 })
 
@@ -63,16 +65,28 @@ const claimed = new Set<string>()
 /** Agents that were looked up and aren't members: null for another type than ours. */
 const strangers = new Map<string, AgentType | null>()
 
+/** The members as last written, for when the engine has emptied the state. */
+let lastKnown: Member[] | undefined
+
 /** The mode's agents, in the order they started. */
 export async function members($: EngineInterface): Promise<Member[]> {
-  return read($, crew)
+  const all = await read($, crew)
+  if (all === null) return lastKnown ?? []
+  // Unknown only after a reload of the plugin.
+  lastKnown ??= all
+
+  return all
+}
+
+/** Changes the members. `to` runs again when another event wrote meanwhile: its last run counts. */
+async function write($: EngineInterface, to: (all: Member[]) => Member[]): Promise<void> {
+  lastKnown = (await update($, crew, all => to(all ?? lastKnown ?? []))) ?? []
 }
 
 /** Changes a member, and answers what it was before: undefined when it is no member any more. */
 async function change($: EngineInterface, id: string, to: (member: Member) => Member): Promise<Member | undefined> {
   const before: { member?: Member } = {}
-  // This runs again when another event wrote meanwhile: the last run counts.
-  await update($, crew, all => {
+  await write($, all => {
     before.member = all.find(one => one.id === id)
     return all.map(one => (one.id === id ? to(one) : one))
   })
@@ -103,7 +117,7 @@ async function noteStart($: EngineInterface, start: Start, id: string, info: Age
     address: info?.name ?? start.member.address,
     messages: [message(id, 'sent', start.member.startedAt)],
   }
-  await update($, crew, all => {
+  await write($, all => {
     // Meanwhile its start answered with another id, or it is in the state and may have been left out by a /clear.
     if (start.id !== id || !starts.includes(start)) return all
     const others = guessed === id ? all : all.filter(one => one.id !== guessed)
@@ -158,7 +172,7 @@ export async function memberOf(
 /** From "keep them" to "per task": agents that wait are gone, those at work are once they end. */
 export async function letGo($: EngineInterface): Promise<void> {
   if (!(await members($)).some(one => one.state === 'idle' && !one.isGone)) return
-  await update($, crew, all => all.map(one => (one.state === 'idle' ? { ...one, isGone: true } : one)))
+  await write($, all => all.map(one => (one.state === 'idle' ? { ...one, isGone: true } : one)))
 }
 
 /**
@@ -168,9 +182,12 @@ export async function letGo($: EngineInterface): Promise<void> {
 async function forgetEarlier($: EngineInterface, isCleared: boolean) {
   const id = await $.session.id()
   const isEarlier = ({ conversation }: Pick<Member, 'conversation'>) => isCleared || conversation !== id
-  starts = starts.filter(one => isWaiting(one) || !isEarlier(one.member))
-  if (!(await members($)).some(isEarlier)) return
-  await update($, crew, all =>
+  const all = await members($)
+  starts = starts.filter(one => isWaiting(one) || !isEarlier(one.member) || !all.some(({ id }) => id === one.id))
+  // One that is starting will be noted as going, too.
+  for (const one of starts) if (isEarlier(one.member)) one.member = { ...one.member, isGone: true }
+  if (!all.some(isEarlier)) return
+  await write($, all =>
     all
       .filter(one => !isEarlier(one) || one.state === 'working')
       .map(one => (isEarlier(one) ? { ...one, isGone: true } : one)),
@@ -275,7 +292,7 @@ async function dropStart($: EngineInterface, start: Start) {
   starts = starts.filter(one => one !== start)
   claimed.delete(keyOf(start.member.report))
   if (isWaiting(start)) return
-  await update($, crew, all => all.filter(one => one.id !== start.id)).catch(() => undefined)
+  await write($, all => all.filter(one => one.id !== start.id)).catch(() => undefined)
 }
 
 /** An agent that wakes in another way than by a judged message, such as one written to just before it ended. */
@@ -465,8 +482,14 @@ export function hookCrew(on: Parameters<Register>[0]): void {
   })
 
   // A /clear ends one conversation, and the same session goes on in another.
-  on('session.end', ($, e, next) => {
+  on('session.end', async ($, e, next) => {
     noteEnd(e.sessionId, e.reason === 'clear')
+    // The state is emptied next, and agents at work go on.
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      await members($)
+        .then(all => carryAgentWork($, all.filter(one => one.state === 'working').map(one => one.id)))
+        .catch(() => undefined)
+    }
 
     return next(e)
   })

@@ -5,6 +5,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import { briefVerdict } from '../hooks/crew-brief'
 import { TYPES } from '../hooks/crew-guard'
 import type { AgentType } from '../types'
+import { forgetfulState } from './crew-clear'
 import { APP, GROUP, PEER, PROJECT, RECORDS, REGISTRY, SUB, prompt, record, slashes, world, type Engine, type On } from './world'
 
 const CREW = 'C:/cfg/master-agents.txt'
@@ -50,6 +51,7 @@ type Options = { crew?: string | null; files?: Record<string, string>; locked?: 
 async function opened($: Engine, on: On, { crew = '', files = PLAIN, locked }: Options = {}) {
   /** What fails with the list: it can start, and end, while the session runs. */
   const lock = { on: locked }
+  const state = forgetfulState(on)
   /** What the user picks in the box; '' closes it. */
   const user = { pick: '', boxes: [] as { question: string; list: string | undefined }[] }
   const commands: Record<string, unknown>[] = []
@@ -93,7 +95,7 @@ async function opened($: Engine, on: On, { crew = '', files = PLAIN, locked }: O
   await $.session.start({ cwd: FOLDER, surface: 'desktop', isInteractive: true })
   await at.clock.advance(2_000)
 
-  return Object.assign(at, { user, lock, commands, order, list: () => at.disk.get(CREW)?.text })
+  return Object.assign(at, { state, user, lock, commands, order, list: () => at.disk.get(CREW)?.text })
 }
 type World = Awaited<ReturnType<typeof opened>>
 
@@ -252,8 +254,9 @@ test('master session does not take its place when the list cannot be written', a
 /** What the engine raises for a /clear, and what the model is told as the new conversation starts. */
 async function clearTo($: Engine, at: World, id: string) {
   const sessionId = at.session.id
-  await $.session.end({ reason: 'clear', sessionId, resume: { sessionId } } as never)
   at.session.id = id
+  await $.session.end({ reason: 'clear', sessionId, resume: { sessionId } } as never)
+  at.state.empty()
   const started = await $.classic.SessionStart({ source: 'clear' })
 
   return started.additionalContext ?? []
@@ -340,6 +343,28 @@ for (const locked of ['read', 'write'] as const) {
   })
 }
 
+test('the mode goes on when the new conversation is asked about before the end of the old one is told', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep'), files: NO_RECORD })
+  const sessionId = at.session.id
+  at.session.id = 'conversation-2'
+  await offered($)
+  await $.session.end({ reason: 'clear', sessionId, resume: { sessionId } } as never)
+  at.state.empty()
+  expect((await $.classic.SessionStart({ source: 'clear' })).additionalContext).toEqual([KEPT])
+  expect(at.list()).toBe(line('keep') + line('keep', 'conversation-2'))
+})
+
+test('an agent at work during a /clear may write its handover file, and nothing else', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep'), files: NO_RECORD })
+  const agentId = await started($, 'explorer')
+  const writeTo = (name: string) =>
+    denied($, { tool: 'Write', file_path: `${TOPIC}/${name}`, content: 'x', agentId })
+  expect(await writeTo('01-explorer.md')).toBe(undefined)
+  await clearTo($, at, 'conversation-2')
+  expect(await writeTo('01-explorer.md')).toBe(undefined)
+  expect(await writeTo('02-explorer.md')).toStartWith('Master agent: ')
+})
+
 test('the types are offered by the list, not by what was known before', async ($, on) => {
   const at = await opened($, on, { crew: line('keep'), files: NO_RECORD })
   await clearTo($, at, 'conversation-2')
@@ -353,8 +378,10 @@ test('a resume of the earlier conversation is in the mode as that one was', asyn
   await clearTo($, at, 'conversation-2')
   await run($, 'agent-mode', 'task')
   const resumeTo = async (id: string) => {
-    await $.session.end({ reason: 'resume', sessionId: at.session.id, resume: { sessionId: at.session.id } } as never)
+    const sessionId = at.session.id
     at.session.id = id
+    await $.session.end({ reason: 'resume', sessionId, resume: { sessionId } } as never)
+    at.state.empty()
     await $.classic.SessionStart({ source: 'resume' })
   }
   await resumeTo('conversation-1')
@@ -481,6 +508,7 @@ const KEPT = 'Master agent: agents in this session are kept. Each one stays and 
 const ONE_TASK = 'Master agent: agents in this session do one task each. One that has reported is gone: start a new one for the next task.'
 const NOT_CHOSEN_YET = "Master agent: the user hasn't chosen yet how agents work in this session. The box comes again when the next agent starts."
 const ENDED = 'Master agent is off in this session now. The note about it in the system prompt no longer holds.'
+const HOLDS_AGAIN = 'Master session is on in its place. A note about master session in the system prompt holds, whatever was said before.'
 const REPLACED = 'Master agent is on in place of master session. The note about master session in the system prompt no longer holds.'
 const toldBy = async ($: Engine, command: string, args = '') => (await answerOf($, command, args)).context ?? []
 
@@ -534,10 +562,19 @@ test('a mode that ends is told to the model, once', async ($, on) => {
 for (const command of ['master-session:master-session', 'master-session']) {
   test(`/${command} tells the model that master agent ended, only when it was on`, async ($, on) => {
     await opened($, on, { crew: line('keep') })
-    expect(await answerOf($, command)).toEqual({ text: 'The skill runs.', context: [ENDED] })
+    expect(await answerOf($, command)).toEqual({ text: 'The skill runs.', context: [ENDED, HOLDS_AGAIN] })
     expect(await answerOf($, command)).toEqual({ text: 'The skill runs.' })
   })
 }
+
+test('from master session to master agent and back, the model is told which note holds', async ($, on) => {
+  await opened($, on, { files: { ...PLAIN, [REGISTRY]: REGISTERED } })
+  const SESSION = 'master-session:master-session'
+  expect(await answerOf($, SESSION)).toEqual({ text: 'The skill runs.' })
+  expect(await toldBy($, ON)).toEqual([REPLACED, NOT_CHOSEN_YET])
+  expect(await toldBy($, SESSION)).toEqual([ENDED, HOLDS_AGAIN])
+  expect(await answerOf($, SESSION)).toEqual({ text: 'The skill runs.' })
+})
 
 test('master agent in place of master session is told to the model', async ($, on) => {
   await opened($, on, { files: { ...PLAIN, [REGISTRY]: REGISTERED } })

@@ -45,7 +45,8 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
   const cwd = `D:/work${n}/shop`
   const env: Record<string, string> = { CLAUDE_CONFIG_DIR: `C:/cfg${n}`, USERPROFILE: 'C:/home' }
   const hooks: { event: string; matcher: Fields; hook: Hook }[] = []
-  let state: Kept = { value: undefined, version: 0 }
+  // Written once, so that nothing of the test before counts: the module remembers its agents too.
+  let state: Kept = { value: { shape: 'crew-2', value: [] }, version: 1 }
   const at = {
     clock,
     cwd,
@@ -61,6 +62,8 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
     listings: 0,
     /** How often the list of sessions was read. */
     reads: 0,
+    /** Whether the state is emptied as a conversation ends, as the engine does. */
+    isEmptied: true,
     folders: [cwd, `${cwd}/api`],
     /** Whether the call an event belongs to was abandoned: the engine's `next.signal`. */
     signal: { aborted: false },
@@ -205,7 +208,16 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
       })
       return { answer, passed }
     },
-    clear: () => raise('classic.SessionStart', { source: 'clear' }, () => ({})),
+    /** A /clear, or a resume of another conversation: the new id stands before the old one's end is told. */
+    swap: async (source: 'clear' | 'resume' = 'clear', between: () => Promise<unknown> = async () => undefined) => {
+      const sessionId = at.conversation
+      at.conversation = `${sessionId}-${source}`
+      await raise('session.end', { reason: source, sessionId, resume: { sessionId } }, () => ({ sessionId }))
+      if (at.isEmptied) state = { value: undefined, version: 0 }
+      await between()
+      await raise('classic.SessionStart', { source }, () => ({}))
+    },
+    clear: () => more.swap('clear'),
     offer: (agent: string) => raise('agent.offer', { agent }, () => ({ isOffered: true })),
     use: (id: string, tokens: number, window = 1000) => {
       at.agents = at.agents.map(one => (one.id === id ? { ...one, tokenCount: tokens, contextWindowSize: window } : one))
@@ -1141,13 +1153,100 @@ test('after a /clear only agents at work are left, and are gone once they end', 
 test('a resume into another conversation does as a /clear, and one of the same keeps the agents', async (_, on) => {
   const { at } = await waitingAgent(on)
   await at.spawn({ prompt: brief(`${TOPIC}/02-explorer.md`) }, at.a2)
-  const resume = () => at.raise('classic.SessionStart', { source: 'resume' }, () => ({}))
-  await resume()
+  await at.raise('classic.SessionStart', { source: 'resume' }, () => ({}))
   expect(await at.members()).toMatchObject([{ id: at.a1, isGone: false }, { id: at.a2, isGone: false }])
 
-  at.conversation = `other-${at.conversation}`
-  await resume()
+  await at.swap('resume')
   expect(await at.members()).toMatchObject([{ id: at.a2, state: 'working', isGone: true }])
+})
+
+for (const source of ['clear', 'resume'] as const) {
+  for (const isEmptied of [true, false]) {
+    test(`an agent at work during a ${source} keeps its handover file, with the state ${isEmptied ? 'emptied' : 'kept'}`, async (_, on) => {
+      const { at, report } = await atWork(on)
+      at.isEmptied = isEmptied
+      const follows = async () => {
+        // By this the guard knows its file, and the diagram that it is going.
+        expect(await at.memberOf(at.a1)).toMatchObject({ type: 'explorer', member: { report: at.path(report), state: 'working' } })
+      }
+      await at.swap(source, follows)
+      await follows()
+      expect(await at.member(at.a1)).toMatchObject({ isGone: true })
+      expect(await at.stop()).toEqual({ block: REMINDER(at.path(report)) })
+      expect((await at.member(at.a1)).reminders).toBe(1)
+
+      // A second one, while it is still at work.
+      await at.swap(source, follows)
+      await follows()
+      expect(await at.stop()).toEqual({ block: REMINDER(at.path(report)) })
+      expect(await at.stop()).toEqual({})
+      expect((await at.report()).text).toContain(at.path(report))
+      expect(await at.member(at.a1)).toMatchObject({ state: 'idle', isGone: true, isMissing: true })
+      await at.swap(source)
+      expect(await at.members()).toEqual([])
+    })
+  }
+}
+
+test('an agent that ends as the conversation is cleared tells of its missing file, and is left out', async (_, on) => {
+  const { at, report } = await atWork(on)
+  await at.swap('clear', async () => {
+    expect((await at.report()).text).toContain(at.path(report))
+  })
+
+  expect(await at.members()).toEqual([])
+  expect((await at.spawn({ resume: { agentId: at.a1 } })).answer).toEqual({ deny: GONE })
+})
+
+test('an agent whose start is under way at a /clear finishes, and is going', async (_, on) => {
+  const { at } = await atWork(on)
+  const second = `${TOPIC}/02-explorer.md`
+  await at.spawn({ prompt: brief(second) }, at.a2, () => at.clear())
+  expect(await at.members()).toMatchObject([
+    { id: at.a1, state: 'working', isGone: true },
+    { id: at.a2, state: 'working', isGone: true, report: at.path(second) },
+  ])
+})
+
+test('an agent that starts between the end of a conversation and the next is kept beside the others', async (_, on) => {
+  const { at } = await atWork(on)
+  const second = `${TOPIC}/02-explorer.md`
+  await at.swap('clear', () => at.spawn({ prompt: brief(second) }, at.a2))
+  expect((await at.members()).map(one => one.id)).toEqual([at.a1, at.a2])
+  expect(await at.stop(at.a2)).toEqual({ block: REMINDER(at.path(second)) })
+})
+
+test('the mode turned off as the conversation is cleared: an agent at work still finishes', async (_, on) => {
+  const { at, report } = await waitingAgent(on)
+  const second = `${TOPIC}/02-explorer.md`
+  await at.spawn({ prompt: brief(second) }, at.a2)
+  await at.swap('clear', async () => {
+    await at.mode(null)
+    await at.letGo()
+  })
+  expect(await at.members()).toMatchObject([{ id: at.a2, state: 'working', isGone: true }])
+  expect(await at.stop(at.a2)).toEqual({ block: REMINDER(at.path(second)) })
+  at.write(second)
+  expect((await at.report({ agentId: at.a2 })).text).toBe('Done.')
+  expect(report).not.toBe(second)
+})
+
+test('a handover file of before a /clear is given to nobody else', async (_, on) => {
+  const { at, report } = await atWork(on)
+  await at.clear()
+
+  expect((await at.spawn({ prompt: brief(report) }, at.a2)).answer.deny).toMatch(/next number/)
+})
+
+test('an agent at work is still known when the state cannot be written at the /clear', async (_, on) => {
+  const { at, report } = await atWork(on)
+  await at.swap('clear', async () => {
+    at.fails = call => call === 'state'
+  })
+  at.fails = () => false
+
+  expect(await at.memberOf(at.a1)).toMatchObject({ member: { report: at.path(report) } })
+  expect(await at.stop()).toEqual({ block: REMINDER(at.path(report)) })
 })
 
 test('a late event does not bring back an agent that a /clear left out', async (_, on) => {

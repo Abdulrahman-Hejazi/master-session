@@ -157,8 +157,8 @@ declare module 'claude-code' {
       opened: Shaped<string | null>
       /** The session the app would not open, named as in `opened`. */
       refused: Shaped<string | null>
-      /** The master agent mode's agents, in the order they started. */
-      crew: Shaped<Member[]>
+      /** The master agent mode's agents, in the order they started; null until the first, and after the engine emptied it. */
+      crew: Shaped<Member[] | null>
       motion: Shaped<Motion>
       /** How many drawings took another's place: each asks for a redraw. */
       swaps: Shaped<number>

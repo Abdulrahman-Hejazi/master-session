@@ -124,7 +124,8 @@ export function noteEnd(id: string, isCleared: boolean): void {
  */
 export async function carryCrewMode($: EngineInterface): Promise<CrewMode | null> {
   const id = await $.session.id()
-  let isOn = seen?.mode != null
+  // Asked about before the end of the earlier one was told, the new one counted as off.
+  let isOn = seen?.mode != null || (seen?.id === id && seen.wasOn === true)
   if (clearedBefore(id).length === 0) {
     // Nobody said that the earlier one ended: it is the one seen last, or before this one.
     const isSeen = seen?.id === id
@@ -203,8 +204,11 @@ export async function renewCrewMode($: EngineInterface): Promise<void> {
 /** How long an answer stands that the list did not give. */
 const RETRY_MS = 30_000
 
-/** The mode as last read or saved, in which conversation, until when that stands, and the conversation seen before. */
-type Seen = { id: string; mode: CrewMode | null; until: number; earlier?: string }
+/**
+ * The mode as last read or saved, in which conversation, and until when that
+ * stands; the conversation seen before, and whether the mode was on there.
+ */
+type Seen = { id: string; mode: CrewMode | null; until: number; earlier?: string; wasOn?: boolean }
 
 let seen: Seen | undefined
 /** Counts the reads as they begin: one that is overtaken changes nothing. */
@@ -218,12 +222,13 @@ async function remember($: EngineInterface, turn: number, id: string, mode: Crew
   const before = seen
   const isSame = before?.id === id
   const earlier = isSame ? before.earlier : before?.id
+  const wasOn = isSame ? before.wasOn : before?.mode != null
   landed = turn
-  if (mode !== undefined) seen = { id, mode, until: Infinity, earlier }
+  if (mode !== undefined) seen = { id, mode, until: Infinity, earlier, wasOn }
   else if (before && isSame) seen = { ...before, until: Math.max(before.until, retryAt) }
   else {
     const isAfterClear = before !== undefined && clearedBefore(id).includes(before.id)
-    seen = { id, mode: isAfterClear ? before.mode : null, until: retryAt, earlier }
+    seen = { id, mode: isAfterClear ? before.mode : null, until: retryAt, earlier, wasOn }
   }
 }
 

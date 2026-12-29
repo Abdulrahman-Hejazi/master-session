@@ -9,6 +9,7 @@ import { drawDiagram } from '../hooks/diagram'
 import { LOAD_MS } from '../hooks/frames'
 import { stateText } from '../hooks/live'
 import type { AgentType, AgentWork, Group, LiveStatus, Member } from '../types'
+import { forgetfulState } from './crew-clear'
 import { APP, BRIEF, GROUP, HOUR, LIVE, PROJECT, RECORDS, REGISTRY, SUB, T0, prompt, record, slashes, starts, status, world, type Engine, type On } from './world'
 
 const CREW = 'C:/cfg/master-agents.txt'
@@ -272,13 +273,15 @@ async function opened(
     return { model: 'claude-opus-5-5', agentId: id }
   })
   on('agent.report', (_, e) => ({ text: e.text, review: 'none' }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  const state = forgetfulState(on)
   const at = world(on, { files, pane })
   at.put(CREW, crew)
   for (const one of others) at.put(`${LIVE}/${one.appId}.json`, JSON.stringify(one))
   await $.session.start({ cwd: FOLDER, surface: surfaces[0] ?? 'desktop', isInteractive: true } as never)
   await at.clock.advance(2_000)
 
-  return Object.assign(at, { user, drawn })
+  return Object.assign(at, { user, drawn, state })
 }
 type World = Awaited<ReturnType<typeof opened>>
 
@@ -286,6 +289,14 @@ const call = ($: Engine, args: Record<string, unknown>) => $.tool.call(args as P
 const run = async ($: Engine, command: string, args = '') =>
   (await $.command.run({ command, args } as Parameters<typeof $.command.run>[0])).text
 const subs = ($: Engine, args = '') => run($, 'subs', args)
+
+/** What the engine raises, and does, for a /clear or a resume of another conversation. */
+async function swapTo($: Engine, at: World, id: string, source: 'clear' | 'resume' = 'clear', sessionId = at.session.id) {
+  at.session.id = id
+  await $.session.end({ reason: source, sessionId, resume: { sessionId } } as never)
+  at.state.empty()
+  await $.classic.SessionStart({ source })
+}
 
 const reportOf = (type: AgentType, number: string) => `${TOPIC}/${number}-${type}.md`
 const briefFor = (type: AgentType, number: string) => `Folder: .\nHandover file: ${reportOf(type, number)}`
@@ -740,8 +751,7 @@ test('after a /clear the diagram stays, before the app knows the new conversatio
   await $.turn.start({ text: 'Hello', turnId: 't0' })
   await at.clock.advance(1_000)
   const ui = await mount($)
-  at.session.id = 'conversation-2'
-  await $.classic.SessionStart({ source: 'clear' })
+  await swapTo($, at, 'conversation-2')
   await at.clock.advance(5_000)
   expect(await nodesOf(ui)).toEqual(['node:conversation-2'])
   expect(await textsOf(ui)).toContain('Master agent: Keep them')
@@ -755,6 +765,49 @@ test('after a /clear the diagram stays, before the app knows the new conversatio
   await at.clock.advance(1_000)
   expect(await drawingOf(ui)).toBe(undefined)
   await ui.unmount()
+})
+
+test('an agent at work during a /clear stays in the diagram, with its tasks and files', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') })
+  const ui = await mount($)
+  const agentId = await begin($, 'implementer', 'refunds')
+  const waits = await begin($, 'explorer', 'invoices', '02')
+  await finish($, at, waits, 'explorer', '02')
+  await call($, { tool: 'TodoWrite', todos: [{ content: 'Find it', status: 'completed' }, { content: 'Fix it', status: 'in_progress' }], agentId })
+  await call($, { tool: 'Edit', file_path: `${FOLDER}/src/refund.ts`, old_string: 'a', new_string: 'b', agentId })
+  await redrawn(at)
+  const before = await subs($, 'refunds')
+  expect(before).toContain('Fix it')
+  expect(before).toContain('refund.ts')
+
+  await swapTo($, at, 'conversation-2')
+  await redrawn(at)
+  expect(await nodesOf(ui)).toEqual(['node:agent-1', 'node:conversation-2'])
+  expect(await subs($, 'refunds')).toBe(before)
+  // What it does next comes on top.
+  await call($, { tool: 'Read', file_path: `${FOLDER}/src/money.ts`, agentId })
+  await redrawn(at)
+  const after = await subs($, 'refunds')
+  for (const part of ['Fix it', 'refund.ts', 'money.ts']) expect(after).toContain(part)
+  await finish($, at, agentId, 'implementer')
+  await at.clock.advance(61_000)
+  expect(await nodesOf(ui)).toEqual(['node:conversation-2'])
+  await ui.unmount()
+})
+
+test('outside the mode what subagents did is left behind at a /clear, as ever', async ($, on) => {
+  let works: unknown
+  on('state.set', { key: 'agentWork' }, (_, e, next) => {
+    works = e.value
+    return next(e)
+  })
+  const at = await opened($, on)
+  await call($, { tool: 'Edit', file_path: `${FOLDER}/src/a.ts`, old_string: 'a', new_string: 'b', agentId: 'b1' })
+  await swapTo($, at, 'conversation-2')
+  await call($, { tool: 'Edit', file_path: `${FOLDER}/src/b.ts`, old_string: 'a', new_string: 'b', agentId: 'b1' })
+  const found = JSON.stringify(works)
+  expect(found).toContain('b.ts')
+  expect(found).not.toContain('a.ts')
 })
 
 test('while the list cannot be read the mode is off for the pane and /subs', async ($, on) => {
@@ -789,7 +842,7 @@ test('a resume into another conversation ends the mode there at once', async ($,
   at.session.id = 'conversation-9'
   // The pane may look before the event comes.
   await at.clock.advance(500)
-  await $.classic.SessionStart({ source: 'resume' })
+  await swapTo($, at, 'conversation-9', 'resume', 'conversation-1')
   await at.clock.advance(2_000)
   expect(await drawingOf(ui)).toBe(undefined)
   await ui.unmount()
@@ -813,8 +866,7 @@ test('a shown pane of a session without the mode reads the list no more once it 
   expect(looked).toBe(0)
 
   // Also while the app does not list the new conversation of a /clear.
-  at.session.id = 'conversation-2'
-  await $.classic.SessionStart({ source: 'clear' })
+  await swapTo($, at, 'conversation-2')
   await at.clock.advance(60_000)
   expect(at.panes).toMatchObject([{ isShown: true }])
   expect(at.fsCalls.filter(one => one === `read ${CREW}`)).toHaveLength(1)
@@ -823,8 +875,7 @@ test('a shown pane of a session without the mode reads the list no more once it 
 test('after a /clear a session in the mode reads the list once more, listed by the app or not', async ($, on) => {
   const at = await opened($, on, { crew: line('keep') })
   const ui = await mount($)
-  at.session.id = 'conversation-2'
-  await $.classic.SessionStart({ source: 'clear' })
+  await swapTo($, at, 'conversation-2')
   at.fsCalls.length = 0
   await at.clock.advance(60_000)
   expect(at.fsCalls.filter(one => one === `read ${CREW}`).length).toBeLessThanOrEqual(1)

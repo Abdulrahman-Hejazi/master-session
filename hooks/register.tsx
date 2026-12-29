@@ -42,7 +42,7 @@ import {
 } from './guard'
 import { drawnViews, followDiagram, forgetDetails, hookPane, isDiagramFollowed, leaveDiagram } from './pane'
 import { checksBegun, hookPublisher, roleChanged, startPublishing } from './publish'
-import { configDir, findMe, knownSiblings, readAgents, readSessions } from './sessions'
+import { configDir, findMe, knownSiblings, readAgents, readSessions, workOf } from './sessions'
 import { readSettings } from './settings'
 import { answerSubs, isInCli } from './subs'
 import { PANE, whileShown } from './watch'
@@ -448,6 +448,8 @@ const CREW_NOTE = [
   'the newest message about it holds.',
 ].join('\n')
 const CREW_ENDED = 'Master agent is off in this session now. The note about it in the system prompt no longer holds.'
+const MASTER_BACK =
+  'Master session is on in its place. A note about master session in the system prompt holds, whatever was said before.'
 const MASTER_REPLACED =
   'Master agent is on in place of master session. The note about master session in the system prompt no longer holds.'
 
@@ -541,9 +543,13 @@ export const register: Register = on => {
         )
         if (!isLeft) return { text: CREW_STILL_ON }
       }
-      await setMaster($, true).catch(() => undefined)
+      const isMaster = await setMaster($, true).then(
+        () => true,
+        () => false,
+      )
+      if (!isInCrew) return next(e)
 
-      return isInCrew ? withContext(await next(e), CREW_ENDED) : next(e)
+      return withContext(await next(e), CREW_ENDED, ...(isMaster ? [MASTER_BACK] : []))
     })
   }
 
@@ -661,7 +667,7 @@ export const register: Register = on => {
         const isPlan = e.tool === 'TodoWrite' || e.tool.endsWith('__update_plan')
         if (touch || isPlan) {
           await update($, agentWork, all => {
-            const was = all[agentId] ?? { files: [], plan: [] }
+            const was = workOf(all, agentId)
             const now: AgentWork = {
               files: touch ? addTouch(was.files, touch) : was.files,
               plan: applyPlan(was.plan, e.tool, args),
