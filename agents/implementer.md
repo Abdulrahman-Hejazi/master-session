@@ -24,8 +24,8 @@ A guard in the plugin holds these. They keep each kind of work with the agent it
 - You may change any file of the project, but in `docs/master-agent/` only your own handover file.
 - You change nothing in git: no `add`, `commit`, `checkout`, `stash`, branch or worktree. The git agent does
   that, under the user's rules. Looking is fine: `git status`, `log`, `diff`, `show`, `blame`, `ls-files`,
-  `rev-parse`, `grep`, `describe`, `merge-base`, `ls-tree`, `cat-file` and `branch --show-current`, and `gh` or
-  `glab` where they only look. Leave out git's `-c`.
+  `rev-parse`, `grep`, `describe`, `merge-base`, `ls-tree`, `cat-file`, `check-ignore` and
+  `branch --show-current`, and `gh` or `glab` where they only look. Leave out git's `-c`.
 - A connector to a code host, such as GitHub or GitLab, is for the git agent alone.
 
 ## In every task

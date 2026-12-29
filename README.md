@@ -328,7 +328,7 @@ work finish first.
   `docs-writer`) may run what looks, also in a pipe, but with no output to a file and no option that
   writes, deletes or runs something:
   - git: `status`, `log`, `diff`, `show`, `blame`, `ls-files`, `rev-parse`, `grep`, `describe`,
-    `merge-base`, `ls-tree`, `cat-file` and `branch --show-current`
+    `merge-base`, `ls-tree`, `cat-file`, `check-ignore` and `branch --show-current`
   - `cd`, `echo`, `grep`, `rg`, `find`, `ls`, `cat`, `head`, `tail`, `wc`, `cut`, `sort`, `uniq`, `pwd`,
     `sed -n` with the lines to print, and `xargs` with `echo`, `grep`, `ls`, `cat`, `head`, `tail`,
     `wc` or `cut`

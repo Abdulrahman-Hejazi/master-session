@@ -27,6 +27,8 @@ const TO_NOWHERE = />>?[ \t]*(?:&\d+|&-|\/dev\/null|\$null|nul)(?=[\s;|&)`]|$)/i
 const BLOCK_COMMENT = /<#[\s\S]*?#>/y
 const HERE_STRING = /@(["'])[ \t]*\r?\n/y
 const NEW_LINE = /\r?\n/y
+const ANSI_ESCAPE = /\\(?:x([\da-fA-F]{1,2})|u([\da-fA-F]{1,4})|U([\da-fA-F]{1,8})|([0-7]{1,3})|c([\s\S])|([\s\S]))/y
+const ANSI_LETTERS: Record<string, string> = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v' }
 /** Without a bracket in it, `$((…))` is always a sum and runs nothing. */
 const SUM = /\$\(\([\w\s+\-*/%<>]*\)\)/y
 /** In PowerShell, what makes the `(…)` after it an argument: a word and a space, unless that word is its own. */
@@ -103,18 +105,20 @@ export function readCommand(source: string, shell: Shell): Script | null {
     return text
   }
 
-  /** `$'…'`, in which a backslash works. */
+  /** `$'…'`, in which a backslash works, also `\x2d` and `\055` for a dash. */
   const ansi = (): string => {
     let text = ''
-    for (at += 2; at < source.length; at++) {
-      const ch = source[at] ?? ''
-      if (ch === "'") {
+    for (at += 2; at < source.length; ) {
+      if (source[at] === "'") {
         at++
         return text
       }
-      if (ch !== '\\') text += ch
-      else if (source[++at] === 'n') text += '\n'
-      else text += source[at] === 't' ? '\t' : (source[at] ?? '')
+      const [all, x, u, U, octal, control, letter] = matchAt(ANSI_ESCAPE) ?? [source[at] ?? '']
+      const hex = x ?? u ?? U
+      const code = hex ? parseInt(hex, 16) : octal ? parseInt(octal, 8) : control ? control.charCodeAt(0) & 31 : null
+      if (code !== null) text += code > 0x10ffff ? '?' : String.fromCodePoint(code)
+      else text += letter === undefined ? all : (ANSI_LETTERS[letter] ?? letter)
+      at += all.length
     }
     isClosed = false
 
@@ -168,9 +172,11 @@ export function readCommand(source: string, shell: Shell): Script | null {
         if (match) {
           at += 1 + match[0].length
         } else if (isSh && /[\w.:/-]/.test(next)) {
-          // A Windows path: C:\work\a.ts.
-          script.text += ch
-          at++
+          // A Windows path keeps it: C:\work\a.ts. In an option, such as `\-o`, it only hides the letter.
+          const word = (/[^\s;|&()]*$/.exec(script.text.slice(-200))?.[0] ?? '').replace(/'/g, '')
+          const isOption = word === '' ? next === '-' : word.startsWith('-')
+          script.text += isOption ? next : ch
+          at += isOption ? 2 : 1
         } else {
           script.text += next === '\\' ? next : quote(next)
           at += 2
@@ -459,8 +465,11 @@ export function isLooker(tool: string, words: string[], at: number, shell: Shell
   return !(isSubstituted && SAYS_TEXT.has(name)) && (LOOKING.get(name)?.(words.slice(at + 1), shell) ?? false)
 }
 
+/** A piece of text as quote() gives it. */
+const QUOTED = /'[^']*'(?:"'"'[^']*')*/g
+
 /** Whether a PowerShell script calls a method, such as `$_.Delete()`: what one does can't be told. */
-export const callsMethod = (script: Script) => /(\.|::)[^\s;|&(){}]*\(/.test(script.text.replace(/'[^']*'/g, '_'))
+export const callsMethod = (script: Script) => /(\.|::)[^\s;|&(){}]*\(/.test(script.text.replace(QUOTED, '_'))
 
 // ---------- shells in a command ----------
 

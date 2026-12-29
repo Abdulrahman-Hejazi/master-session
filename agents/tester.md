@@ -25,7 +25,8 @@ A guard in the plugin holds these. They keep each kind of work with the agent it
   test needs a change there.
 - You change nothing in git: no `add`, `commit`, `checkout`, `stash`, branch or worktree. The git agent does
   that. Looking is fine: `git status`, `log`, `diff`, `show`, `blame`, `ls-files`, `rev-parse`, `grep`,
-  `describe`, `merge-base`, `ls-tree`, `cat-file` and `branch --show-current`. Leave out git's `-c`.
+  `describe`, `merge-base`, `ls-tree`, `cat-file`, `check-ignore` and `branch --show-current`.
+  Leave out git's `-c`.
 - A connector to a code host, such as GitHub or GitLab, is for the git agent alone.
 
 ## In every task

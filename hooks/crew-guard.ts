@@ -48,7 +48,7 @@ export type AgentAt = { cwd: string; home?: string; folder: string; report: stri
 // ---------- what a refusal says ----------
 
 /** What every agent may ask git; `--version` too. */
-const LOOKS = 'status, log, diff, show, blame, ls-files, rev-parse, grep, describe, merge-base, ls-tree, cat-file'
+const LOOKS = 'status, log, diff, show, blame, ls-files, rev-parse, grep, describe, merge-base, ls-tree, cat-file, check-ignore'
 const GIT_ASKS = `${LOOKS} and branch --show-current`
 
 const MASTER_READS =
@@ -240,11 +240,9 @@ const GIT_LOOKS = new Set(LOOKS.split(', '))
 const GIT_VALUE_FLAGS = new Set(['-C', '--git-dir', '--work-tree', '--namespace'])
 /** Options that make a looking subcommand write a file or run a program. */
 const NOT_LOOKING = /^--(ou\w*(=|$)|ext-)/
-const ALSO_NOT_LOOKING = new Map([
-  // `-O` opens a program, also as `-lO`; -e and -f take the rest of the word.
-  ['grep', /^--(op|textc)|^-[^-ef]*O/],
-  ['cat-file', /^--(te|fi(?!lter=))/],
-])
+const CAT_FILE_RUNS = /^--(te|fi(?!lter=))/
+/** `-O` opens a program, also as `-lO`; -e and -f take the rest of the word, or the next one. */
+const GREP_RUNS = /^--(op|textc)|^-[^-ef]*O/
 /** Settings that make git run a program, unless it is a harmless one. */
 const RUNS_PROGRAM =
   /^--config-env|^alias\.[^=]*=\s*!|^(core\.(pager|editor|sshcommand|fsmonitor|hookspath|askpass)|sequence\.editor|diff\.external|gpg\.program|(pager|credential)\..*|.*\.(textconv|command|cmd|driver|clean|smudge|process|helper))=(?!(true|false|cat)?$)/i
@@ -259,6 +257,20 @@ function commandReason(type: AgentType): string {
   return type === 'git-agent' ? ONLY_GIT : ONLY_LOOKING
 }
 
+/** Whether a looking subcommand is given an option that makes it do more. */
+function doesMore(subcommand: string, args: string[]): boolean {
+  if (subcommand !== 'grep') {
+    return args.some(arg => NOT_LOOKING.test(arg) || (subcommand === 'cat-file' && CAT_FILE_RUNS.test(arg)))
+  }
+  for (let at = 0; at < args.length && args[at] !== '--'; at++) {
+    const arg = args[at] ?? ''
+    if (GREP_RUNS.test(arg)) return true
+    if (/^-[^-ef]*[ef]$/.test(arg)) at++
+  }
+
+  return false
+}
+
 function isGitAllowed(type: AgentType, args: string[]): boolean {
   const settings: string[] = []
   let at = 0
@@ -270,8 +282,7 @@ function isGitAllowed(type: AgentType, args: string[]): boolean {
   }
   const subcommand = args[at] ?? ''
   const isLooking = GIT_LOOKS.has(subcommand)
-  const refused = [NOT_LOOKING, ALSO_NOT_LOOKING.get(subcommand)]
-  if (isLooking && args.slice(at + 1).some(arg => refused.some(pattern => pattern?.test(arg)))) return false
+  if (isLooking && doesMore(subcommand, args.slice(at + 1))) return false
   if (type === 'git-agent') return !settings.some(setting => RUNS_PROGRAM.test(setting))
   if (settings.length > 0) return false
 

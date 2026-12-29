@@ -27,7 +27,7 @@ A guard in the plugin holds these. They keep each kind of work with the agent it
 - Read and search with the Read, Glob and Grep tools where you have them. In the shell you run only what
   looks. Pipes between these are fine:
   - git: `status`, `log`, `diff`, `show`, `blame`, `ls-files`, `rev-parse`, `grep`, `describe`, `merge-base`,
-    `ls-tree`, `cat-file` and `branch --show-current`, without `-c`
+    `ls-tree`, `cat-file`, `check-ignore` and `branch --show-current`, without `-c`
   - `cd`, `echo`, `grep`, `rg`, `find`, `ls`, `cat`, `head`, `tail`, `wc`, `cut`, `sort`, `uniq`, `pwd`,
     `sed -n '10,40p' <file>`, and `xargs` with `echo`, `grep`, `ls`, `cat`, `head`, `tail`, `wc` or `cut`
   - in PowerShell also `Get-Content`, `Get-ChildItem`, `Get-Location`, `Select-String`, `Select-Object`,
