@@ -5,7 +5,7 @@
 // Every hook passes its event on when something in it fails, but for a choice
 // the user made that can't be saved: that refuses the start. Waiting on
 // another hook's promise is a hook's own time, and past its budget the engine
-// goes on without it: so none waits for the box, and an offer waits a second.
+// goes on without it: so none does.
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentReportInput, AgentSpawnInput, EngineInterface, Register } from 'claude-code'
 
@@ -41,8 +41,6 @@ export const FULL_PERCENT = 70
 export const GONE_MS = 60_000
 /** Messages kept for each member. */
 const MESSAGES = 10
-/** How long an offer waits for a look at the list that another one began. */
-const LOOK_MS = 1000
 
 const crew = atom({ plugin: 'master-session', key: 'crew' } as const, [], {
   shape: 'crew-1',
@@ -193,17 +191,21 @@ async function chooseMode(
   }
 }
 
-async function homeOf($: EngineInterface): Promise<string | undefined> {
-  return (await $.env.get('USERPROFILE')) || (await $.env.get('HOME')) || undefined
-}
-
 const keyOf = (report: string) => norm(report, '')
 
 /** Judges a brief and, when it is accepted, takes its handover file. */
 async function acceptBrief($: EngineInterface, type: AgentType, prompt: string) {
-  const [cwd, home, all] = await Promise.all([$.session.cwd(), homeOf($), members($)])
+  const [cwd, profile, home, all] = await Promise.all([
+    $.session.cwd(),
+    $.env.get('USERPROFILE'),
+    $.env.get('HOME'),
+    members($),
+  ])
   // Nothing waits between the look at `claimed` and the claim: another brief may be judged right now.
-  const verdict = briefVerdict(type, prompt, cwd, home, [...all.map(one => one.report), ...claimed])
+  const verdict = briefVerdict(type, prompt, cwd, profile || home || undefined, [
+    ...all.map(one => one.report),
+    ...claimed,
+  ])
   if ('deny' in verdict) return verdict
   claimed.add(keyOf(verdict.report))
   // What can't be looked up is no reason to refuse.
@@ -277,14 +279,11 @@ async function judgeMore($: EngineInterface, to: unknown, text: string, signal: 
   const all = await members($)
   const was = all.find(one => one.id === to) ?? all.filter(one => one.address !== '' && one.address === to).pop()
   if (!was) return null
-  // Gone stays gone, also once the mode is off.
-  if (was.isGone && was.state !== 'working') return { deny: GONE }
+  // Both hold with the mode off too: gone stays gone, and nobody would follow a second brief.
+  if (was.state === 'working') return namesOther(text, was.report) ? { deny: atWorkReason(was) } : null
+  if (was.isGone) return { deny: GONE }
   const mode = await crewMode($)
   if (!mode) return null
-  if (was.state === 'working') {
-    const isOther = namesOther(text, was.report, await $.session.cwd(), await homeOf($))
-    return isOther ? { deny: atWorkReason(was) } : null
-  }
   if (was.context && was.context.percent >= FULL_PERCENT) return { deny: fullReason(was.context.percent) }
   const choice = mode === 'ask' ? await chooseMode($, signal, 'Send this') : { mode }
   if ('deny' in choice) return choice
@@ -382,36 +381,14 @@ async function markEnd($: EngineInterface, id: string, status: AgentReportInput[
 
 /** What the last look at the list said, and in which conversation. */
 let seen: { id: string; isOn: boolean } | undefined
-/** The look that offers coming together share. */
-let looking: Promise<boolean> | undefined
 
 /** Whether the mode is on. While the list can't be read, it is as this session saw it last, or off. */
-async function look($: EngineInterface): Promise<boolean> {
+async function isOnNow($: EngineInterface): Promise<boolean> {
   const id = await $.session.id()
   const mode = await crewMode($).catch(() => undefined)
   if (mode !== undefined) seen = { id, isOn: mode !== null }
 
   return seen !== undefined && seen.id === id && seen.isOn
-}
-
-/** As look(), but with one look for the offers of a turn. Nobody waits longer than LOOK_MS for another one's. */
-async function isOnNow($: EngineInterface): Promise<boolean> {
-  const shared = looking
-  if (shared) {
-    const tooLong = $.clock.sleep(LOOK_MS).then(() => {
-      if (looking !== shared) return false
-      looking = undefined
-      return look($)
-    })
-    return Promise.race([shared, tooLong])
-  }
-  const own = look($)
-  looking = own
-  try {
-    return await own
-  } finally {
-    if (looking === own) looking = undefined
-  }
 }
 
 // ---------- the events ----------

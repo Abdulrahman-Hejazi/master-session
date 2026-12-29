@@ -72,9 +72,20 @@ function absolute(raw: string, cwd: string, home?: string): string {
   return `${/^\/{0,2}/.exec(path)?.[0] ?? ''}${parts.join('/')}`
 }
 
-/** Whether a message names a handover file other than this one. */
-export const namesOther = (text: string, report: string, cwd: string, home?: string) =>
-  pathsUnder('Handover file', text).some(path => norm(absolute(path, cwd, home), cwd) !== norm(report, cwd))
+/** The handover files that stand in a text, whatever is around them, from `docs/` on. */
+const reportsIn = (text: string) =>
+  [
+    ...text
+      .replace(/\\/g, '/')
+      .matchAll(/docs\/master-agent\/\d{4}-\d{2}-\d{2}-[^/]+\/\d{2,}-[\w-]+\.md\b/gi),
+  ].map(([path]) => path.toLowerCase())
+
+/** Whether a message to the agent that writes `report` gives it another handover file. */
+export function namesOther(message: string, report: string): boolean {
+  const own = reportsIn(report)
+
+  return [...message.matchAll(lineOf('Handover file'))].some(([line]) => reportsIn(line).some(path => !own.includes(path)))
+}
 
 /** The brief with another path under a label. */
 const withPath = (prompt: string, label: Label, from: string, to: string) =>

@@ -77,7 +77,7 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
   const engine = () => {
     let seen: Kept | undefined
     return {
-      clock: { now: async () => clock.now(), sleep: (ms: number) => clock.sleep(ms) },
+      clock: { now: async () => clock.now() },
       env: { get: async (name: string) => env[name] },
       session: { id: async () => `conversation-${n}`, cwd: async () => cwd },
       fs: {
@@ -851,18 +851,42 @@ test('a message to an agent at work passes as it is', async (_, on) => {
   expect(await at.members()).toEqual(before)
 })
 
-test('an agent at work gets no second brief, but messages about its own', async (_, on) => {
-  const { at, report } = await atWork(on)
-  const own = `Go on.\nHandover file: ${at.path(report).toUpperCase()}`
+for (const mode of ['keep', null] as const) {
+  test(`an agent at work gets no second brief while the mode is ${mode ?? 'off'}, but messages about its own`, async (_, on) => {
+    const { at, report } = await atWork(on)
+    await at.mode(mode)
+    const own = at.path(report)
+    const other = `${TOPIC}/02-explorer.md`
 
-  expect(await at.send({ message: brief(`${TOPIC}/02-explorer.md`) })).toEqual({
-    answer: { deny: `Master agent: name-${at.a1} is still at work. Send this once it has reported.` },
-    passed: [],
+    for (const line of [
+      other,
+      `\`${at.path(other)}\` (the next one)`,
+      other.replace(/\//g, '\\'),
+      `${own}, then ${other}`,
+      `${TOPIC}/01-tester.md`,
+      report.replace('refund-bug', 'other-topic'),
+    ]) {
+      expect(await at.send({ message: `Folder: .\nHandover file: ${line}` })).toEqual({
+        answer: { deny: `Master agent: name-${at.a1} is still at work. Send this once it has reported.` },
+        passed: [],
+      })
+    }
+    for (const line of [
+      report,
+      own.toUpperCase(),
+      own.replace(/\//g, '\\'),
+      `${own} (add the Proof part)`,
+      `\`${report}\` still lacks Proof.`,
+      `add Proof to ${report}.`,
+      'still lacks Proof',
+      '',
+    ]) {
+      const message = `Go on.\nHandover file: ${line}`
+      expect((await at.send({ message })).passed).toMatchObject([{ message }])
+    }
+    expect((await at.member(at.a1)).report).toBe(own)
   })
-  expect((await at.send({ message: own })).passed).toMatchObject([{ message: own }])
-  expect((await at.send({ message: brief(report) })).passed.length).toBe(1)
-  expect((await at.member(at.a1)).report).toBe(at.path(report))
-})
+}
 
 test('a message to an agent that waits needs a new brief', async (_, on) => {
   const { at, report } = await waitingAgent(on)
@@ -1121,28 +1145,18 @@ test('a late event does not bring back an agent that a /clear left out', async (
   expect(await at.members()).toEqual([])
 })
 
-test('offers that come together share one look at the list', async (_, on) => {
+test('eight offers at once are answered alike, however slow the list is', async (_, on) => {
   const at = await host(on, 'keep')
-  const all = () => Promise.all(TYPES.map(type => at.offer(`master-session:${type}`)))
-  at.reads = 0
+  for (const isOffered of [true, false]) {
+    at.during = async () => undefined
+    await at.mode(isOffered ? 'keep' : null)
+    at.during = async () => at.clock.sleep(1500)
+    const all = Promise.all(TYPES.map(type => at.offer(`master-session:${type}`)))
+    await at.clock.settle()
+    await at.clock.advance(1500)
 
-  expect(await all()).toEqual(TYPES.map(() => ({ isOffered: true })))
-  expect(at.reads).toBe(1)
-  await at.mode(null)
-  expect(await all()).toEqual(TYPES.map(() => ({ isOffered: false })))
-})
-
-test('an offer waits a second at most for the look of another one', async (_, on) => {
-  const at = await host(on, 'keep')
-  at.during = () => new Promise(() => undefined)
-  void at.offer('master-session:tester')
-  await at.clock.settle()
-  at.during = async () => undefined
-  const next = at.offer('master-session:docs-writer')
-  await at.clock.advance(1000)
-
-  expect(await next).toEqual({ isOffered: true })
-  expect(await at.offer('master-session:tester')).toEqual({ isOffered: true })
+    expect(await all).toEqual(TYPES.map(() => ({ isOffered })))
+  }
 })
 
 test('when the list cannot be read, the types are offered as they were last', async (_, on) => {
