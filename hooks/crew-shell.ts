@@ -1,8 +1,9 @@
 // Reads a shell command for the master agent mode's rules (crew-guard.ts): which
 // programs it runs, through quotes, comments, here-documents and other programs.
 // It covers the usual spellings and is no shell. Not seen: what a script, an
-// alias of several words, `find -exec`, `ssh` or a variable's value runs, a
-// redirection written before the command, and a program named by a substitution.
+// alias of several words, `find -exec`, `env -S`, `ssh`, `docker`, `su -c` or a
+// variable's value runs, a redirection written before the command, and a program
+// named by a substitution.
 import { WRAPPERS, segments, toolOf } from './guard'
 
 export type Shell = 'sh' | 'powershell'
@@ -29,6 +30,10 @@ const NEW_LINE = /\r?\n/y
 
 /** What stands in a quoted word where a command's output comes. */
 export const SUBSTITUTED = '$()'
+
+/** The word that follows a string given to a variable of PowerShell: `$m = 'ls'` runs nothing, `$m = ls` does. */
+const IS_STRING = '\u0001'
+const STARTS_ASSIGNMENT = /(^|[\s;|&({])\$[\w:]+\s*\+?=\s*$/
 
 /** Text as one quoted piece that segments() gives back unchanged. */
 const quote = (text: string) => `'${text.replace(/'/g, `'"'"'`)}'`
@@ -130,13 +135,19 @@ export function readCommand(source: string, shell: Shell): Script | null {
   const read = (end: string): Script => {
     const script: Script = { text: '', writesFile: false, inputs: [], inner: [] }
     const documents: { end: string; isLiteral: boolean }[] = []
-    let depth = 0
-    const isWordStart = () => /^$|[\s;|&(]/.test(script.text.slice(-1))
+    /** The open brackets: true for `$(`, whose `)` is part of a word. */
+    const brackets: boolean[] = []
+    let isAfterGroup = false
+    const isWordStart = () => /^$|[\s;|&(]/.test(script.text.slice(-1)) || (isAfterGroup && script.text.endsWith(')'))
+    const addString = (text: string) => {
+      const isAssigned = !isSh && STARTS_ASSIGNMENT.test(script.text.slice(-200))
+      script.text += quote(text) + (isAssigned ? ` ${IS_STRING}` : '')
+    }
     while (at < source.length) {
       const ch = source[at] ?? ''
       const next = source[at + 1] ?? ''
       let match: RegExpExecArray | null = null
-      if (ch === end && depth === 0) {
+      if (ch === end && brackets.length === 0) {
         at++
         return script
       }
@@ -161,17 +172,17 @@ export function readCommand(source: string, shell: Shell): Script | null {
         at += match[0].length
       } else if (!isSh && (match = matchAt(HERE_STRING))) {
         at += match[0].length
-        script.text += quote(match[1] === "'" ? literal("\n'@") : expanded(script, '\n"@'))
+        addString(match[1] === "'" ? literal("\n'@") : expanded(script, '\n"@'))
       } else if (isSh && ch === '$' && next === "'") {
         script.text += quote(ansi())
       } else if (isSh && ch === '$' && next === '"') {
         at++
       } else if (ch === '"') {
         at++
-        script.text += quote(expanded(script, '"'))
+        addString(expanded(script, '"'))
       } else if (ch === "'") {
         at++
-        script.text += quote(literal("'"))
+        addString(literal("'"))
       } else if (source.startsWith('<<<', at)) {
         script.text += ' <<< '
         at += 3
@@ -199,8 +210,8 @@ export function readCommand(source: string, shell: Shell): Script | null {
         script.text += match ? ' ' : '>'
         at += match ? match[0].length : 1
       } else {
-        if (ch === '(') depth++
-        if (ch === ')' && depth > 0) depth--
+        if (ch === '(') brackets.push(script.text.endsWith('$'))
+        if (ch === ')') isAfterGroup = !brackets.pop()
         script.text += ch
         at++
       }
@@ -219,13 +230,26 @@ export function readCommand(source: string, shell: Shell): Script | null {
 
 /** Words before a command that belong to the shell. */
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '.'])
-/** Programs that run the command after them. */
-const RUNNERS = new Set([
-  'time', 'sudo', 'doas', 'exec', 'builtin', 'command', 'xargs', 'nohup', 'env', 'timeout', 'nice', 'stdbuf', 'setsid',
-  'npx', 'bunx', 'uvx', 'pipx', 'winpty', 'start', 'start-process', 'saps',
+/** Programs that run the command after them, each with its flags that take the next word: `xargs -d '\n'`, `env -u NAME`. */
+const RUNNERS = new Map<string, RegExp>([
+  ['xargs', /^(-[adEILnPs]|--(arg-file|delimiter|max-lines|max-args|max-procs|max-chars))$/],
+  ['env', /^(-[uC]|--(unset|chdir))$/],
+  ['timeout', /^(-[ks]|--(kill-after|signal))$/],
+  ['sudo', /^(-[ughpCDRTUrt]|--(user|group|host|prompt|chdir|chroot|other-user|role|type))$/],
+  ['doas', /^-[uC]$/],
+  ['nice', /^(-n|--adjustment)$/],
+  ['stdbuf', /^(-[ioe]|--(input|output|error))$/],
+  ['time', /^(-[of]|--(output|format))$/],
+  ['exec', /^-a$/],
+  ['npx', /^(-p|--package)$/],
+  ['uvx', /^(-p|--from|--with|--python)$/],
+  ['pipx', /^--(spec|python)$/],
+  ['wsl', /^(-[du]|--(distribution|user|cd|shell-type))$/],
+  ['start', /^\/d$/i],
+  ['start-process', /^-(argumentlist|args|windowstyle|workingdirectory|verb|redirect\w+)$/i],
+  ['saps', /^-(argumentlist|args|windowstyle|workingdirectory|verb|redirect\w+)$/i],
+  ...['command', 'builtin', 'nohup', 'setsid', 'bunx', 'winpty'].map((name): [string, RegExp] => [name, /^$/]),
 ])
-/** Their flags that take the next word as a value: `xargs -d '\n'`, `env -u NAME`. */
-const RUNNER_VALUE_FLAG = /^-[unksgIdLPaC]$/
 const VC_TOOLS = new Set(['git', 'gh', 'glab'])
 const ASSIGNMENT = /^[A-Za-z_]\w*\+?=/
 
@@ -238,42 +262,66 @@ export function commandsOf(script: Script): string[][] {
   })
 }
 
+/** Shells, and programs that hand their arguments to one. */
+export const SHELLS = new Set([...WRAPPERS, 'watch', 'trap'])
+
 /**
- * The program a simple command runs, and where its name stands. With `isWary`,
- * flags of a program that runs another can't hide git: any later word that is
- * git, gh, glab or a shell counts. `tool` is '' when nothing runs.
+ * The program a simple command runs, and where its name stands. `tool` is ''
+ * when nothing runs. With `isWary`, git counts too where an unknown flag of a
+ * program that runs another may have taken the word before it as its value.
  */
 export function programOf(words: string[], vars: Map<string, string>, isWary: boolean): { tool: string; at: number } {
   // Text such as "a; git=b" gives git no other name; `$git` may be one.
   const toolAt = (at: number) => (VC_TOOLS.has(words[at] ?? '') ? (words[at] ?? '') : toolOf(words.slice(at, at + 1), vars).tool)
-  const isJudged = (tool: string) => VC_TOOLS.has(tool) || WRAPPERS.has(tool)
   let runner = ''
   let at = 0
   while (at < words.length) {
     const word = words[at] ?? ''
     const name = (word.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, '')
+    const valueFlags = RUNNERS.get(name)
     if (word.startsWith('$') && words[at + 1] === '=') {
-      at += 2
+      at += words[at + 3] === IS_STRING ? 4 : 2
     } else if (ASSIGNMENT.test(word) || KEYWORDS.has(name)) {
       at++
-    } else if (RUNNERS.has(name)) {
+    } else if (valueFlags !== undefined) {
       runner = name
       at++
       // `command -v git` only asks where git is.
       if (name === 'command' && /^-v$/i.test(words[at] ?? '')) return { tool: '', at: 0 }
-      const start = at
-      while (at < words.length && /^(-|$|[\d.]+[smhd]?$)/.test(words[at] ?? '')) at += RUNNER_VALUE_FLAG.test(words[at] ?? '') ? 2 : 1
-      if (isWary && at > start && !isJudged(toolAt(at))) {
-        const judged = words.findIndex((_, i) => i >= start && isJudged(toolAt(i)))
-        if (judged !== -1) at = judged
-      }
+      const isFlag = name === 'start' ? /^(-|\/[a-z]+$|$)/i : /^(-|$|[\d.]+[smhd]?$)/
+      while (at < words.length && isFlag.test(words[at] ?? '')) at += valueFlags.test(words[at] ?? '') ? 2 : 1
+      const isMaybeValue = /^--\w[\w-]*$/.test(words[at - 1] ?? '') && !SHELLS.has(toolAt(at)) && !VC_TOOLS.has(toolAt(at))
+      if (isWary && isMaybeValue && /^(git|gh|glab|.*[\\/]git\.exe)$/i.test(words[at + 1] ?? '')) at++
     } else {
       return { tool: toolAt(at) || name, at }
     }
   }
 
-  return { tool: runner, at }
+  return { tool: runner, at: Math.min(at, words.length) }
 }
+
+// ---------- programs that only look ----------
+
+/** As a refusal names them. */
+export const LOOKERS = 'grep, rg, ls, cat, head, tail, wc, pwd and find'
+/** Each program that only looks, with the flags that make it run another, delete or write. */
+const LOOKING = new Map<string, RegExp | null>([
+  ['rg', /^--(pre|hostname-bin)(=|$)/],
+  ['find', /^-(exec|ok|delete|fprint|fls)/],
+  ...[
+    'grep', 'egrep', 'fgrep', 'ls', 'cat', 'head', 'tail', 'wc', 'pwd',
+    'get-content', 'get-childitem', 'select-string', 'get-location',
+  ].map((name): [string, null] => [name, null]),
+])
+
+/** Whether a program with these arguments only looks at files or at what is piped to it. */
+export function isLooker(tool: string, args: string[]): boolean {
+  const refused = LOOKING.get(tool)
+
+  return refused !== undefined && !args.some(arg => refused?.test(arg))
+}
+
+// ---------- shells in a command ----------
 
 /** Which shell reads the command that a wrapper is given. */
 export const shellOf = (wrapper: string): Shell =>
@@ -282,6 +330,9 @@ export const shellOf = (wrapper: string): Shell =>
 /** An encoded PowerShell command: `-e`, `-ec` and the prefixes of -EncodedCommand. */
 export const isEncoded = (wrapper: string, args: string[]) =>
   ['pwsh', 'powershell'].includes(wrapper) && args.some(arg => /^-(ec?|en[a-z]*)$/i.test(arg))
+
+/** PowerShell's flags that take the next word, and their short forms. */
+const POWERSHELL_VALUE_FLAG = /^-(ep|ex\w*|w|wi\w*|wd|wo\w*|o\w*|if|inp\w*|v|ver\w*|config\w*|psc\w*|settings\w*|custom\w*)$/i
 
 /** The command or script a wrapper is given, without the wrapper's own flags; '' when it reads its input. */
 export function wrappedCommand(wrapper: string, args: string[]): string {
@@ -294,10 +345,15 @@ export function wrappedCommand(wrapper: string, args: string[]): string {
       if (/[ck]/i.test(flag[1] ?? '')) return [flag[2] ?? '', ...args.slice(at + 1)].join(' ').trim()
     }
   } else if (shellOf(wrapper) === 'powershell') {
-    while (/^-/.test(args[at] ?? '')) at += /^-(ep|ex\w*|w|windowstyle|wd|workingdirectory|o\w*)$/i.test(args[at] ?? '') ? 2 : 1
+    while (/^-/.test(args[at] ?? '')) at += POWERSHELL_VALUE_FLAG.test(args[at] ?? '') ? 2 : 1
   } else {
     // The first word that is no flag is the command after -c, or else a script. `-euo pipefail`: -o takes a value.
-    while (/^[-+]/.test(args[at] ?? '')) at += /^([-+][a-z]*o|--rcfile|--init-file)$/i.test(args[at] ?? '') ? 2 : 1
+    for (; /^[-+]/.test(args[at] ?? ''); at++) {
+      const flag = args[at] ?? ''
+      if (wrapper !== 'trap' && /^-[a-z]*s[a-z]*$/.test(flag) && !flag.includes('c')) return ''
+      if (wrapper === 'watch' ? /^(-n|--interval)$/.test(flag) : /^([-+][a-z]*o|--rcfile|--init-file)$/i.test(flag)) at++
+    }
+    if (args[at] === '/dev/stdin') return ''
   }
 
   return args.slice(at).join(' ')

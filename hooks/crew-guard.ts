@@ -12,9 +12,12 @@
 // listed below passes, and a folder such as `billing.api` is refused.
 import type { AgentType } from '../types'
 import {
+  LOOKERS,
+  SHELLS,
   SUBSTITUTED,
   commandsOf,
   isEncoded,
+  isLooker,
   programOf,
   readCommand,
   shellOf,
@@ -22,7 +25,7 @@ import {
   type Script,
   type Shell,
 } from './crew-shell'
-import { EDIT_TOOLS, WRAPPERS, editTargets, isReadOnlyVc, norm, toolVariables, under } from './guard'
+import { EDIT_TOOLS, editTargets, isReadOnlyVc, norm, toolVariables, under } from './guard'
 
 export const TYPES: readonly AgentType[] = [
   'explorer', 'analyst', 'planner', 'implementer', 'tester', 'reviewer', 'docs-writer', 'git-agent',
@@ -70,11 +73,11 @@ const AGENT_HANDOVER =
   'Master agent: in docs/master-agent an agent writes only its own handover file, the one its brief names. The rest is left to the master and the other agents.'
 
 const ONLY_LOOKING =
-  `Master agent: this agent runs only cd and git that looks (${LOOKS}), with no pipe, \`-c\` or output to a file. ` +
-  'An implementer or a tester runs the rest, and the git agent changes git.'
+  `Master agent: this agent runs only cd, git that looks (${LOOKS}; no \`-c\`) and ${LOOKERS}, also in a pipe, but with no output to a file ` +
+  'and no flag that runs a program or deletes. An implementer or a tester runs the rest, and the git agent changes git.'
 const ONLY_GIT =
-  'Master agent: the git agent runs only cd, git, gh and glab, with no pipe, no output to a file and no git setting that runs a program. ' +
-  'An implementer or a tester runs the rest.'
+  `Master agent: the git agent runs only cd, git, gh, glab and ${LOOKERS}, also in a pipe, but with no output to a file ` +
+  'and no flag or git setting that runs a program. An implementer or a tester runs the rest.'
 const CODER_GIT =
   `Master agent: with git, gh and glab this agent changes nothing. It may run git ${LOOKS} and ${KNOWS}, without \`-c\` or --output; ` +
   'leave the rest to the git agent.'
@@ -106,9 +109,9 @@ const WORKTREE_TOOLS = new Set(['EnterWorktree', 'ExitWorktree', 'mcp__ccd_host_
 /** The app's own pull request tools are a code host's; this one only looks. */
 const PR_STATUS = 'mcp__ccd_pr__get_status'
 const READ_TERMINAL = 'mcp__terminal__read_terminal'
-/** Tools that run the `command` they are given, and the shell that reads it. */
-const COMMAND_TOOLS = new Map<string, Shell>([
-  ['Bash', 'sh'], ['Monitor', 'sh'], ['PowerShell', 'powershell'], ['mcp__terminal__run_in_terminal', 'powershell'],
+/** Tools that run the `command` they are given, and the shells that may read it: a terminal has the user's own. */
+const COMMAND_TOOLS = new Map<string, Shell[]>([
+  ['Bash', ['sh']], ['Monitor', ['sh']], ['PowerShell', ['powershell']], ['mcp__terminal__run_in_terminal', ['powershell', 'sh']],
 ])
 /** The skill of either mode, also when copied into the user's own skills. */
 const MODE_SKILL = /\bmaster-(agent|session)\b/i
@@ -179,9 +182,9 @@ const isFile = (path: string) => /[^/]\.(?!\d+$)[^/.]+$/.test(path) || BARE_FILE
 
 const TEST_FOLDERS = [
   /^(tests?|spec|__(tests|mocks|snapshots|fixtures)__|e2e|cypress|testdata|testfixtures|.+\.(unit|integration|functional|e2e)?tests?)$/i,
-  // The capital tells ShopTests and commonTest from latests and contest.
+  // The capital tells ShopTests from latests. Kotlin and Gradle name commonTest, androidUnitTest and so on.
   /[A-Za-z0-9]Tests$/,
-  /^[a-z]\w*Test$/,
+  /^(common|ios|macos|linux|android|jvm|js|wasm|native|desktop|integration|functional|unit|ui)(Unit|Instrumented)?Test$/,
 ]
 const TEST_NAMES = [
   /\.(tests?|spec|e2e|cy)\.\w+$/i,
@@ -266,7 +269,7 @@ function isGitAllowed(type: AgentType, args: string[]): boolean {
 
 const isVcAllowed = (type: AgentType, tool: string, args: string[]) =>
   type === 'git-agent' ||
-  (isCoder(type) && (isReadOnlyVc(tool, args) || (tool === 'gh' && /^((-R|--repo)[ =]\S+ )?pr diff\b/.test(args.join(' ')))))
+  (isCoder(type) && (isReadOnlyVc(tool, args) || /^((-R|--repo)[ =]\S+ )?(pr|mr) diff\b/.test(args.join(' '))))
 
 /** Why this type may not run the command, or null when it may. */
 function commandVerdict(type: AgentType, raw: string, shell: Shell): string | null {
@@ -291,7 +294,7 @@ function scriptVerdict(type: AgentType, script: Script, shell: Shell): string | 
   for (const words of commands) {
     const { tool, at } = programOf(words, vars, isCoder(type))
     const args = words.slice(at + 1)
-    if (WRAPPERS.has(tool)) {
+    if (SHELLS.has(tool)) {
       if (isEncoded(tool, args)) return UNREADABLE
       const hereString = args.indexOf('<<<')
       const given = wrappedCommand(tool, hereString === -1 ? args : args.slice(0, hereString))
@@ -306,9 +309,8 @@ function scriptVerdict(type: AgentType, script: Script, shell: Shell): string | 
     } else if (tool === 'gh' || tool === 'glab') {
       if (!isVcAllowed(type, tool, args)) return reason
     } else if (!isCoder(type)) {
-      // `cat <<EOF` only passes a text on, such as a commit message.
-      const isText = tool === 'cat' && args.length === 0 && script.inputs.length > 0
-      if (!isText && !['cd', 'set-location', ''].includes(tool)) return reason
+      const isLooking = isLooker(tool, args) && !words.slice(0, at).includes('xargs')
+      if (!isLooking && !['cd', 'set-location', ''].includes(tool)) return reason
     }
     // `xargs git log` or `GIT_EXTERNAL_DIFF=x git diff`: what stands before git counts too.
     const isOnlyLooking = !isCoder(type) && type !== 'git-agent'
@@ -381,8 +383,8 @@ export function agentVerdict(type: AgentType, tool: string, input: Record<string
   if (EDIT_TOOLS.has(tool)) {
     return editTargets(tool, input).map(raw => editVerdict(type, raw ?? '', at)).find(verdict => verdict !== null) ?? null
   }
-  const shell = COMMAND_TOOLS.get(tool)
-  if (shell !== undefined) return commandVerdict(type, textOf(input.command), shell)
+  const shells = COMMAND_TOOLS.get(tool)
+  if (shells) return shells.map(shell => commandVerdict(type, textOf(input.command), shell)).find(verdict => verdict !== null) ?? null
   if (startsServer(tool, input)) return isCoder(type) ? null : commandReason(type)
   if (type === 'git-agent' || tool === PR_STATUS) return null
   if (WORKTREE_TOOLS.has(tool)) return AGENT_WORKTREE

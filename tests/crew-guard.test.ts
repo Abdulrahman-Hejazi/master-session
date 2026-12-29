@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { TYPES, agentVerdict, isCodeHost, isTestFile, masterVerdict, typeOf, type AgentAt, type MasterAt } from '../hooks/crew-guard'
+import { MODE_REASON, TYPES, agentVerdict, isCodeHost, isTestFile, masterVerdict, typeOf, type AgentAt, type MasterAt } from '../hooks/crew-guard'
 import type { AgentType } from '../types'
 
 type Input = Record<string, unknown>
@@ -119,6 +119,8 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       ['PowerShell', { command: 'ls' }],
       ['Monitor', { command: 'tail -f a.log' }],
       ['mcp__terminal__run_in_terminal', { command: 'ls' }],
+      bash('git log | head -5'),
+      bash('grep x README.md'),
       ['mcp__terminal__open_terminal_tab', {}],
       ['mcp__Claude_Browser__preview_start', { name: 'web' }],
     ],
@@ -282,6 +284,65 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
     allowedFor: ALL,
   },
   {
+    name: 'look at files in the shell, and pass the output on to a program that looks',
+    calls: [
+      ...[
+        'cat a.ts',
+        'git log | head -5',
+        'grep -rn "it\'s | x" src',
+        'egrep x a.ts; fgrep x a.ts; /usr/bin/grep x a.ts',
+        'rg --files -g "*.ts" | wc -l',
+        'ls -la src && pwd',
+        'tail -n 20 a.log 2>&1',
+        'find src -name "*.ts" -not -path "*/x/*" | head',
+        'find . -type f \\( -name "*.ts" -o -name "*.md" \\) 2>/dev/null | grep -v x | wc -l',
+        'cat a.ts > /dev/null',
+        'bash -c "ls | head"',
+        'cd src && ls',
+        'grep -c x "$(git ls-files a.ts)"',
+      ].map(bash),
+      ['PowerShell', { command: 'Get-ChildItem -Recurse src | Select-String x' }],
+      ['PowerShell', { command: 'Get-Content a.ts 2>$null; Get-Location' }],
+      ['Monitor', { command: 'tail -f a.log | grep x' }],
+    ],
+    allowedFor: ALL,
+  },
+  {
+    name: 'let no program that looks run another, delete or write',
+    calls: [
+      ...[
+        'find . -name x -exec rm {} \\;',
+        'find . -execdir ./x +',
+        'find . -ok rm {} \\;',
+        'find . -okdir rm {} \\;',
+        'find . -name x -delete',
+        'find . -fprint a.txt',
+        'find . -fprintf a.txt %p',
+        'find . -fls a.txt',
+        'rg --pre ./x y',
+        'rg --pre=./x y',
+        'rg --hostname-bin ./x y',
+        'cat a.ts > b.ts',
+        "cat > b.ts <<'EOF'\nx\nEOF",
+        'ls >> a.txt',
+        'grep x a.ts | tee b.ts',
+        'ls | xargs rm',
+        'ls | xargs cat',
+        'cat a.ts | sort -o b.ts',
+        'cat a.ts | sed s/a/b/',
+        'cat a.ts | awk 1',
+        'ls | npm test',
+        'cat build.sh | bash',
+        'ls $(npm test)',
+        'cat "$(npm test)"',
+      ].map(bash),
+      ['PowerShell', { command: 'Get-ChildItem | Remove-Item' }],
+      ['PowerShell', { command: 'Get-Content a.ts | Set-Content b.ts' }],
+      ['PowerShell', { command: 'Get-ChildItem | ForEach-Object { npm test }' }],
+    ],
+    allowedFor: CODERS,
+  },
+  {
     name: 'change something in git only as git agent',
     calls: [
       'git commit -m x',
@@ -316,6 +377,23 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       'winpty git push',
       'Start-Process git -ArgumentList push',
       'git log "`git push`"',
+      "bash -c \"$(cat <<'EOF'\ngit push\nEOF\n)\"",
+      'git push 2>&1 | tail',
+      'git push 2>&1 | tail -5 | grep x',
+      'env --unset GIT_DIR git push',
+      'sudo --user me git push',
+      'timeout -k 5 60 "C:/Program Files/Git/bin/git.exe" push',
+      'sudo -n git push',
+      'powershell -Version 5.1 -Command "git push"',
+      'powershell -InputFormat None -Command "git push"',
+      'powershell -InputFormat None -NoLogo git push',
+      'wsl git push',
+      'wsl -d Ubuntu -- git push',
+      'watch git push',
+      'watch -n 5 "git push"',
+      'trap "git push" EXIT',
+      'start /b git push',
+      '(git status)# it\'s\ngit push # it\'s',
     ].map(bash),
     allowedFor: ['git-agent'],
   },
@@ -329,7 +407,6 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       'bash <<< "git push"',
       "echo 'git push' | bash",
       'if true; then x; elif git push; then y; fi',
-      "bash -c \"$(cat <<'EOF'\ngit push\nEOF\n)\"",
       'eval "$(echo git push)"',
       "bash <<'END-X'\ngit push\nEND-X",
       'bash <<\\EOF\ngit push\nEOF',
@@ -337,6 +414,12 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       'echo "it is; git push',
       'git log --author="a',
       "echo it's; git push",
+      'npm test; xargs --unheard-of x git push',
+      'bash -s -- a <<EOF\ngit push\nEOF',
+      'bash /dev/stdin <<EOF\ngit push\nEOF',
+      "(npm test)# it's\ngit push # it's",
+      'echo $(date)#1; git push',
+      'xargs -I{} sh -c "git add {}; npm test"',
     ].map(bash),
     allowedFor: NONE,
   },
@@ -383,6 +466,8 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       'git --version',
       'gh pr diff 1',
       'gh -R o/r pr diff 1',
+      'glab mr diff 1',
+      'glab -R o/r mr diff 1',
     ].map(bash),
     allowedFor: [...CODERS, 'git-agent'],
   },
@@ -404,9 +489,7 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
     calls: [
       'npm test',
       './gradlew build',
-      'cat a.ts',
       'git log | sh',
-      'git log | head -5',
       'git log & npm test',
       'git log "$(npm test)"',
       'git log $(npm test)',
@@ -516,6 +599,24 @@ test('the git agent commits with a message of several lines', () => {
   expect(agentVerdict('git-agent', 'PowerShell', { command: `git commit -m @'\n${message}\n'@` }, AGENT)).toBe(null)
 })
 
+test('the git agent keeps a message in a variable of PowerShell', () => {
+  const verdict = (command: string) => agentVerdict('git-agent', 'PowerShell', { command }, AGENT)
+  expect(verdict("$msg = @'\nDon't\n'@\ngit commit -m $msg")).toBe(null)
+  expect(verdict('$msg = "Fix it"; git commit -m $msg')).toBe(null)
+  expect(verdict("$msg='Fix it'\ngit commit -m $msg")).toBe(null)
+  for (const command of ['$x = npm test', '$x = ./build.ps1', '$x = & "./build.ps1"', '$x = "a" | npm test', '$x = "$(npm test)"', '"a"; npm test']) {
+    expect(verdict(command)).toMatch(/implementer.*tester/)
+  }
+})
+
+test("a terminal's command is read by the rules of both kinds of shell", () => {
+  const verdict = (type: AgentType, command: string) => agentVerdict(type, 'mcp__terminal__run_in_terminal', { command }, AGENT)
+  expect(verdict('implementer', 'echo \\"; git push; echo \\"')).toMatch(/git agent/)
+  expect(verdict('implementer', 'echo "a\\"; git push')).toMatch(/git agent/)
+  expect(verdict('implementer', 'npm test')).toBe(null)
+  expect(verdict('explorer', 'git status')).toBe(null)
+})
+
 test('text written to a file is no command, but text given to a shell is', () => {
   const verdict = (command: string) => agentVerdict('implementer', 'Bash', { command }, AGENT)
   expect(verdict("cat > a.md <<'EOF'\ngit push\nEOF")).toBe(null)
@@ -527,6 +628,11 @@ test('text written to a file is no command, but text given to a shell is', () =>
   for (const command of [
     'echo "git push" > notes.txt',
     'git ls-files | xargs grep git',
+    'timeout 60 go test ./internal/git ./internal/x',
+    'timeout 120 npx vitest run src/git --reporter=dot',
+    'find src -name "*.ts" | xargs -I{} grep -n "git" {}',
+    'git ls-files | xargs -n1 grep git src',
+    'trap "rm -f a.tmp" EXIT',
     'if grep -q git a.txt; then npm test; fi',
     "npm test # don't git push",
     "echo it's",
@@ -542,9 +648,10 @@ test("the agents' refusals say who does it instead", () => {
   expect(reason('tester', edit('src/a.ts'))).toMatch(/test files.*implementer/)
   expect(reason('docs-writer', edit('src/a.ts'))).toMatch(/\.md.*implementer/)
   expect(reason('implementer', bash('git push'))).toMatch(/git agent/)
-  expect(reason('explorer', bash('npm test'))).toMatch(/implementer.*tester/)
-  expect(reason('git-agent', bash('npm test'))).toMatch(/implementer.*tester/)
+  expect(reason('explorer', bash('npm test'))).toMatch(/git.*grep, rg, ls, cat, head, tail, wc, pwd and find.*implementer.*tester/)
+  expect(reason('git-agent', bash('npm test'))).toMatch(/gh, glab.*grep, rg, ls, cat, head, tail, wc, pwd and find.*implementer.*tester/)
   expect(reason('analyst', ['AskUserQuestion', {}])).toMatch(/handover file/)
+  expect(reason('analyst', ['Skill', { skill: 'master-session:master-agent' }])).toBe(MODE_REASON)
 })
 
 test('an agent reaches its own handover file however it is spelled, and no other', () => {
@@ -593,6 +700,10 @@ test('test files are known by folder or name, below the folder of the work', () 
     'src\\ATest.java',
     'ShopTests/Helper.swift',
     'src/commonTest/kotlin/H.kt',
+    'src/iosTest/H.kt',
+    'src/integrationTest/java/H.java',
+    'src/androidUnitTest/H.kt',
+    'ShopUITests/Helper.swift',
     'a_test.ts',
     'src/a.tests.ts',
     'cypress/support/commands.ts',
@@ -606,6 +717,7 @@ test('test files are known by folder or name, below the folder of the work', () 
     'src/contest.py',
     'src/Latests/a.ts',
     'src/contests/a.ts',
+    'src/abTest/a.ts',
     'src/attestation/a.ts',
     'tests/../src/a.ts',
     'tests',
