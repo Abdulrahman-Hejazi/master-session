@@ -52,3 +52,18 @@ Claude Code 2.1.358, 2026-12-29, a throwaway mod with two Haiku agents, in real 
 ## 3. The box
 
 Pending: needs a click in the desktop app.
+
+## 7. The finished version in real sessions
+
+Four `claude -p` sessions on a throwaway project, master on Sonnet, permission modes `acceptEdits` and `auto`.
+
+- No agent starts before the choice is made; where no box can be shown, the refusal names `/agent-mode`.
+- An implementer fixed a bug and wrote its file. More work went to the same agent. `/subs` listed it.
+- The master was refused code. The git agent made exactly the commit that was asked for, on a new branch.
+- The mode, the master's note and the choice were there right after a `/clear`. `off` stayed off after another one.
+- An agent doesn't get the master's note.
+- In `acceptEdits` a test command still needs the user's approval, as in any session. The agent said so and claimed no result.
+- **The engine empties `$.state` at a `/clear`**, between `session.end` and `SessionStart`: an agent at work lost its handover file.
+  Its entry is now also kept in the module, which goes on through a `/clear`. Repeated: the agent wrote its file.
+
+Not seen yet: the box, the pane and `/subs` in the desktop app and on the phone, a real terminal, macOS.
