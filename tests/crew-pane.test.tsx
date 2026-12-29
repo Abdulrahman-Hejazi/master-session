@@ -820,21 +820,15 @@ test('a shown pane of a session without the mode reads the list no more once it 
   expect(at.fsCalls.filter(one => one === `read ${CREW}`)).toHaveLength(1)
 })
 
-test('after a /clear a session in the mode reads the list every half minute at most', async ($, on) => {
+test('after a /clear a session in the mode reads the list once more, listed by the app or not', async ($, on) => {
   const at = await opened($, on, { crew: line('keep') })
   const ui = await mount($)
   at.session.id = 'conversation-2'
   await $.classic.SessionStart({ source: 'clear' })
   at.fsCalls.length = 0
   await at.clock.advance(60_000)
-  expect(at.fsCalls.filter(one => one === `read ${CREW}`).length).toBeLessThanOrEqual(3)
+  expect(at.fsCalls.filter(one => one === `read ${CREW}`).length).toBeLessThanOrEqual(1)
   expect(await textsOf(ui)).toContain('Master agent: Keep them')
-
-  // Once the app lists it, the list alone says it.
-  at.put(`${RECORDS}/${APP}.json`, record(['conversation-1', 'conversation-2'], 'scratch'))
-  at.put(CREW, '')
-  await at.clock.advance(61_000)
-  expect(await textsOf(ui)).not.toContain('Master agent: Keep them')
   await ui.unmount()
 })
 

@@ -5,7 +5,6 @@ import type { EngineInterface } from 'claude-code'
 
 import type { AgentMode } from '../types'
 import { MAX_AGE_DAYS, dayOf, isSessionId } from './guard'
-import { ownAppId } from './publish'
 import { configDir, knownSiblings } from './sessions'
 
 /** 'ask': the mode is on, and the user has made no choice yet. */
@@ -62,15 +61,93 @@ async function readCrew($: EngineInterface) {
   return { path, today, entries: parseCrew(text, today) }
 }
 
-/** This session's mode. A /clear gives it a new conversation id: until that one
- *  is on the list, the newest of its earlier conversations there says it. */
-async function modeIn($: EngineInterface, id: string, entries: Map<string, Entry>): Promise<CrewMode | null> {
-  const own = entries.get(id)
-  if (own) return own.mode
-  if (entries.size === 0) return null
-  const newest = [...(await knownSiblings($, id))].reverse().find(one => entries.has(one))
+/** How often a write is tried again when another session wrote the list first. */
+const WRITE_TRIES = 5
 
-  return (newest !== undefined && entries.get(newest)?.mode) || null
+/** What the list stands at, for a write that may not lose another session's: undefined where that can't be told. */
+async function versionOf($: EngineInterface): Promise<number | undefined> {
+  const path = `${await configDir($)}/master-agents.txt`
+  // Such a write follows no link and, on 0, only makes a new file.
+  return (async () => $.fs.stat(path))().then(
+    ({ isLink, version }) => (isLink ? undefined : version),
+    (error: { message?: string }) => (/\bENOENT$/.test(error.message ?? '') ? 0 : undefined),
+  )
+}
+
+/**
+ * Changes the list. `edit` answers whether there is anything to write, and runs
+ * again on the newest list when another session wrote meanwhile.
+ */
+async function changeCrew(
+  $: EngineInterface,
+  edit: (entries: Map<string, Entry>, today: string) => boolean | Promise<boolean>,
+): Promise<void> {
+  for (let tries = 0; tries < WRITE_TRIES; tries++) {
+    const version = await versionOf($)
+    const { path, today, entries } = await readCrew($)
+    if (!(await edit(entries, today))) return
+    const text = formatCrew(entries)
+    if (version === undefined) return $.fs.write(path, text)
+    const written = await $.fs.write(path, text, { ifVersion: version })
+    if (written?.isSet !== false) return
+  }
+  throw new Error('other sessions keep changing the list')
+}
+
+// ---------- after a /clear ----------
+
+/**
+ * The conversations that a /clear ended in this process, oldest first, and the
+ * one that goes on: the first that is asked about after them. The app lists it
+ * a moment late, and a terminal never does.
+ */
+let cleared: { ids: string[]; to?: string } = { ids: [] }
+
+/** The earlier conversations of this same session, as far as this process saw them. */
+function clearedBefore(id: string): string[] {
+  const { ids } = cleared
+  const at = ids.indexOf(id)
+  if (at !== -1) return ids.slice(0, at)
+  if (ids.length > 0) cleared.to ??= id
+
+  return cleared.to === id ? ids : []
+}
+
+/** Notes that a conversation ended. It goes on in a new one only after a /clear. */
+export function noteEnd(id: string, isCleared: boolean): void {
+  cleared = { ids: isCleared ? [...clearedBefore(id), id] : [] }
+}
+
+/**
+ * After a /clear: the new conversation goes on the list, with the mode of the
+ * one before. Answers that mode; for a session without it nothing is read.
+ */
+export async function carryCrewMode($: EngineInterface): Promise<CrewMode | null> {
+  const id = await $.session.id()
+  let isOn = seen?.mode != null
+  if (clearedBefore(id).length === 0) {
+    // Nobody said that the earlier one ended: it is the one seen last, or before this one.
+    const isSeen = seen?.id === id
+    const before = isSeen ? seen?.earlier : seen?.id
+    if (before === undefined) return isSeen ? (seen?.mode ?? null) : null
+    cleared = { ids: [...clearedBefore(before), before], to: id }
+    isOn ||= isSeen
+  }
+  if (!isOn) return null
+  // If it can't be written now, the next prompt adds it, and until then the earlier one says the mode.
+  await renewCrewMode($).catch(() => undefined)
+
+  return crewMode($).catch(() => modeNow($))
+}
+
+// ---------- this session's mode ----------
+
+/** The mode of this conversation, or of the newest one before a /clear that is on the list. */
+async function modeIn($: EngineInterface, id: string, entries: Map<string, Entry>): Promise<CrewMode | null> {
+  if (entries.size === 0) return null
+  const newestOf = (ids: string[]) => entries.get([...ids].reverse().find(one => entries.has(one)) ?? '')?.mode
+
+  return newestOf([...clearedBefore(id), id]) ?? newestOf(await knownSiblings($, id)) ?? null
 }
 
 /** Null when the mode is off in this session. Rejects when the list can't be read. */
@@ -90,28 +167,35 @@ export async function crewMode($: EngineInterface): Promise<CrewMode | null> {
 }
 
 /** Puts this session on the list with its mode; null takes it off, with all its
- *  app session's conversations, and writes nothing when none is there. */
+ *  earlier conversations, and writes nothing when none is there. */
 export async function setCrewMode($: EngineInterface, mode: CrewMode | null): Promise<void> {
   const id = await $.session.id()
   if (!isSessionId(id)) return
-  const { path, today, entries } = await readCrew($)
-  if (mode) entries.set(id, { day: today, mode })
-  else if (![id, ...(await knownSiblings($, id))].map(one => entries.delete(one)).some(Boolean)) return
-  await $.fs.write(path, formatCrew(entries))
+  let isChanged = false
+  await changeCrew($, async (entries, today) => {
+    if (mode) entries.set(id, { day: today, mode })
+    isChanged =
+      mode !== null ||
+      [id, ...clearedBefore(id), ...(await knownSiblings($, id))].map(one => entries.delete(one)).some(Boolean)
+    return isChanged
+  })
+  if (!isChanged) return
   begun += 1
   landed = begun
-  seen = { id, appId: ownAppId(), mode, until: Infinity }
+  seen = { id, mode, until: Infinity }
 }
 
 /** Renews this session's date once a day, so that only sessions nobody uses
  *  lapse, and adds the new conversation's id after a /clear. */
 export async function renewCrewMode($: EngineInterface): Promise<void> {
-  const [id, { path, today, entries }] = await Promise.all([$.session.id(), readCrew($)])
-  if (entries.get(id)?.day === today || !isSessionId(id)) return
-  const mode = await modeIn($, id, entries)
-  if (!mode) return
-  entries.set(id, { day: today, mode })
-  await $.fs.write(path, formatCrew(entries))
+  const [id, list] = await Promise.all([$.session.id(), readCrew($)])
+  const isNew = ({ entries, today }: Pick<typeof list, 'entries' | 'today'>) => entries.get(id)?.day !== today
+  if (!isNew(list) || !isSessionId(id)) return
+  await changeCrew($, async (entries, today) => {
+    const mode = isNew({ entries, today }) ? await modeIn($, id, entries) : null
+    if (mode) entries.set(id, { day: today, mode })
+    return mode !== null
+  })
 }
 
 // ---------- the mode as it was seen last ----------
@@ -119,57 +203,64 @@ export async function renewCrewMode($: EngineInterface): Promise<void> {
 /** How long an answer stands that the list did not give. */
 const RETRY_MS = 30_000
 
-/**
- * The mode as last read or saved, in which conversation and app session, and until when that stands.
- * `earlier` is set while the answer is one from before a /clear: the conversation that it was read in.
- */
-type Seen = { id: string; appId: string; mode: CrewMode | null; until: number; earlier?: string }
+/** The mode as last read or saved, in which conversation, until when that stands, and the conversation seen before. */
+type Seen = { id: string; mode: CrewMode | null; until: number; earlier?: string }
 
 let seen: Seen | undefined
 /** Counts the reads as they begin: one that is overtaken changes nothing. */
 let begun = 0
 let landed = 0
 
-/** Notes what a read of the list said: undefined when it failed, which leaves what was known of this conversation. */
+/** Notes what a read of the list said: undefined when it failed, which leaves what was known of this session. */
 async function remember($: EngineInterface, turn: number, id: string, mode: CrewMode | null | undefined) {
-  const before = seen
-  const appId = ownAppId()
   const retryAt = (await $.clock.now()) + RETRY_MS
+  if (turn < landed) return
+  const before = seen
   const isSame = before?.id === id
   const earlier = isSame ? before.earlier : before?.id
-  // After a /clear the app lists the new conversation a moment late: until then a mode that was on stays on.
-  const isAfterClear = async () =>
-    before?.mode != null &&
-    earlier !== undefined &&
-    appId !== '' &&
-    before.appId === appId &&
-    (mode === undefined || !(await knownSiblings($, id)).includes(earlier))
-  let next: Seen = { id, appId, mode: mode ?? null, until: mode === undefined ? retryAt : Infinity }
-  if (before && mode === undefined && isSame) next = { ...before, until: Math.max(before.until, retryAt) }
-  else if (before && !mode && (await isAfterClear())) next = { ...before, id, until: retryAt, earlier }
-  if (turn < landed) return
   landed = turn
-  seen = next
+  if (mode !== undefined) seen = { id, mode, until: Infinity, earlier }
+  else if (before && isSame) seen = { ...before, until: Math.max(before.until, retryAt) }
+  else {
+    const isAfterClear = before !== undefined && clearedBefore(id).includes(before.id)
+    seen = { id, mode: isAfterClear ? before.mode : null, until: retryAt, earlier }
+  }
 }
 
 /**
  * This session's mode for those who ask often: the list is read for a
  * conversation that wasn't asked about yet, and with `isFresh`. While it can't
- * be read the mode is as it was seen last in this conversation, or off.
+ * be read the mode is as it was seen last in this session, or off.
  */
 export async function modeNow($: EngineInterface, isFresh = false): Promise<CrewMode | null> {
   const id = await $.session.id()
-  const now = await $.clock.now()
-  // An answer from before a /clear is none after a resume, which leaves the app session.
-  const isStill = seen?.earlier === undefined || seen.appId === ownAppId()
-  if (!isFresh && seen?.id === id && now < seen.until && isStill) {
-    // The app can know this session later than the list.
-    seen.appId ||= ownAppId()
-    return seen.mode
-  }
+  if (!isFresh && seen?.id === id && (await $.clock.now()) < seen.until) return seen.mode
   await crewMode($).catch(() => undefined)
 
   return seen?.id === id ? seen.mode : null
+}
+
+// ---------- what the model is told ----------
+
+/**
+ * How agents work, in the words for the model. They go into the conversation,
+ * once for each choice: the system prompt of one that has begun stays as it is.
+ */
+export const MODE_TOLD: Record<CrewMode, string> = {
+  keep:
+    'Master agent: agents in this session are kept. Each one stays and remembers its work until the session ends, ' +
+    'but a reviewer always starts fresh.',
+  task:
+    'Master agent: agents in this session do one task each. One that has reported is gone: ' +
+    'start a new one for the next task.',
+  ask:
+    "Master agent: the user hasn't chosen yet how agents work in this session. " +
+    'The box comes again when the next agent starts.',
+}
+
+/** Adds a choice made while the model works to the conversation. The model reads it with its next request. */
+export async function tellMode($: EngineInterface, mode: CrewMode): Promise<void> {
+  await $.session.append({ message: { type: 'user', content: [{ type: 'text', text: MODE_TOLD[mode] }] } })
 }
 
 // ---------- the user's choice ----------

@@ -10,7 +10,8 @@ hand over, and answer the user. The agents do the work. If you do it yourself, n
 fresh eyes and no file says what was done. That's why these rules exist.
 
 Only the user turns this mode on or off (`/master-session:master-agent`, with `off` after it) or
-changes how agents work (`/agent-mode`). If one of these is needed, tell them.
+changes how agents work (`/agent-mode`). If one of these is needed, tell them. Once the conversation says that
+master agent is off, these rules no longer hold.
 
 ## 1. What you do yourself
 
@@ -94,8 +95,8 @@ docs/master-agent/<yyyy-mm-dd>-<topic>/
 `00-plan.md` is the first thing you write, for small work too; there a few lines do. It holds the request
 in the user's words, the order with its reason in a line, the status of each part, and what the user
 decided. Its first line is `Status: DRAFT`, `Status: APPROVED <date>`, `Status: DONE` or
-`Status: ABANDONED`. Keep it up to date: after a `/clear` the agents that waited are gone, and you go on
-from these files with new ones.
+`Status: ABANDONED`. Keep it up to date: after a `/clear`, or once Claude Code was closed and the session
+resumed, the agents of before are gone, and you go on from these files with new ones.
 
 The other files belong to the agents. You only read them.
 
@@ -120,9 +121,10 @@ Handover file: docs/master-agent/<yyyy-mm-dd>-<topic>/<nn>-<type>.md
 
 ## 6. Keep them, or per task
 
-The plugin asks the user how agents work, so you don't. Your system prompt says what they chose. Until they
-choose, no agent starts. While the box is open, every other start is refused: start those again after the
-answer. If they closed the box, say that you are waiting for their choice. It comes again with the next start.
+The plugin asks the user how agents work, so you don't. The conversation tells you what they chose, and each
+change: the newest message about it holds. Until they choose, no agent starts. While the box is open, every
+other start is refused: start those again after the answer. If they closed the box, say that you are waiting
+for their choice. It comes again with the next start.
 
 - **Kept until the session ends:** give related work to the agent that knows that part, with `SendMessage`
   to its id and a new brief in the same form. When it is refused because its memory is full, start a new

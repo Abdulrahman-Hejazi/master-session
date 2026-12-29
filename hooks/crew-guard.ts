@@ -97,7 +97,7 @@ const editReason = (type: AgentType) => {
 
 // ---------- tools ----------
 
-const AGENT_TOOLS = new Set(['Agent', 'Task'])
+export const AGENT_TOOLS = new Set(['Agent', 'Task'])
 const APP_MESSAGE = 'mcp__ccd_session_mgmt__send_message'
 /** Tools that make another session run. */
 const SESSION_STARTS = new Set([

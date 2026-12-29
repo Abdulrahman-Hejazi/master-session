@@ -1,6 +1,6 @@
 // Master agent as a session meets it: the commands, the guard and the note,
 // through the whole plugin.
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 import { briefVerdict } from '../hooks/crew-brief'
 import { TYPES } from '../hooks/crew-guard'
@@ -87,6 +87,7 @@ async function opened($: Engine, on: On, { crew = '', files = PLAIN, locked }: O
   })
   on('agent.report', (_, e) => ({ text: e.text, review: 'none' }) as never)
   on('agent.offer', () => ({ isOffered: true }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   const at = world(on, { files })
   if (crew !== null) at.put(CREW, crew)
   await $.session.start({ cwd: FOLDER, surface: 'desktop', isInteractive: true })
@@ -98,17 +99,18 @@ type World = Awaited<ReturnType<typeof opened>>
 
 const call = ($: Engine, args: Record<string, unknown>) => $.tool.call(args as Parameters<typeof $.tool.call>[0])
 const denied = async ($: Engine, args: Record<string, unknown>) => (await call($, args)).deny
-const run = async ($: Engine, command: string, args = '') =>
-  (await $.command.run({ command, args } as Parameters<typeof $.command.run>[0])).text
-const compose = async ($: Engine) =>
+const answerOf = ($: Engine, command: string, args = '') =>
+  $.command.run({ command, args } as Parameters<typeof $.command.run>[0])
+const run = async ($: Engine, command: string, args = '') => (await answerOf($, command, args)).text
+const compose = async ($: Engine, tools: string[] = [], traits: 'teammate'[] = []) =>
   (
     await $.prompt.compose({
       model: 'claude-opus-5-5',
       promptModel: 'claude-opus-5-5',
       surfaces: ['desktop'],
-      tools: [],
+      tools,
       outputStyle: null,
-      traits: [],
+      traits,
     })
   ).sections.slice(1)
 
@@ -245,6 +247,164 @@ test('master session does not take its place when the list cannot be written', a
   expect((await compose($)).map(section => section.id)).toEqual(['master-session:agents'])
 })
 
+// ---------- a /clear ----------
+
+/** What the engine raises for a /clear, and what the model is told as the new conversation starts. */
+async function clearTo($: Engine, at: World, id: string) {
+  const sessionId = at.session.id
+  await $.session.end({ reason: 'clear', sessionId, resume: { sessionId } } as never)
+  at.session.id = id
+  const started = await $.classic.SessionStart({ source: 'clear' })
+
+  return started.additionalContext ?? []
+}
+const offered = async ($: Engine) => (await $.agent.offer({ agent: 'master-session:explorer' } as never)).isOffered
+const MASTER_HELD = "Master agent: the master doesn't open code."
+/** A terminal has no record of the app's; the app writes one a moment late. */
+const NO_RECORD = { [`${PROJECT}/conversation-1.jsonl`]: prompt('Hello') }
+const AFTER_CLEAR = [['in a terminal', NO_RECORD], ['in the app, whose record comes late', PLAIN]] as const
+
+for (const [where, files] of AFTER_CLEAR) {
+  test(`after a /clear ${where} the mode goes on at once, and how agents work with it`, async ($, on) => {
+    const at = await opened($, on, { crew: line('task') + OTHERS, files })
+    await clearTo($, at, 'conversation-2')
+
+    expect(at.list()).toBe(line('task') + line('task', 'conversation-2') + OTHERS)
+    expect(await denied($, READ_CODE)).toStartWith(MASTER_HELD)
+    expect((await compose($)).map(section => section.id)).toEqual(['master-session:agents'])
+    expect(await offered($)).toBe(true)
+    expect(at.order).toEqual(['write'])
+  })
+
+  test(`off right after a /clear ${where} ends the mode for good`, async ($, on) => {
+    const at = await opened($, on, { crew: line('keep') + OTHERS, files })
+    await clearTo($, at, 'conversation-2')
+    await run($, ON, 'off')
+    expect(at.list()).toBe(OTHERS)
+
+    at.put(`${RECORDS}/${APP}.json`, record(['conversation-1', 'conversation-2'], 'scratch'))
+    await at.clock.advance(61_000)
+    expect(await compose($)).toEqual([])
+    expect(await call($, READ_CODE)).toEqual(RAN)
+    expect(await offered($)).toBe(false)
+    await clearTo($, at, 'conversation-3')
+    expect(await call($, READ_CODE)).toEqual(RAN)
+    expect(at.list()).toBe(OTHERS)
+  })
+
+  test(`a second /clear ${where} keeps the mode, and off then takes off all three`, async ($, on) => {
+    const at = await opened($, on, { crew: line('keep') + OTHERS, files })
+    await clearTo($, at, 'conversation-2')
+    await clearTo($, at, 'conversation-3')
+    expect(await denied($, READ_CODE)).toStartWith(MASTER_HELD)
+    expect(at.list()).toBe(line('keep') + line('keep', 'conversation-2') + line('keep', 'conversation-3') + OTHERS)
+
+    await run($, ON, 'off')
+    expect(at.list()).toBe(OTHERS)
+  })
+}
+
+test('off just before a /clear ends the mode for the new conversation too', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') + OTHERS, files: NO_RECORD })
+  await run($, ON, 'off')
+  await clearTo($, at, 'conversation-2')
+
+  expect(at.list()).toBe(OTHERS)
+  expect(await call($, READ_CODE)).toEqual(RAN)
+})
+
+test('a /clear is followed without the word that the old conversation ended', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep'), files: NO_RECORD })
+  at.session.id = 'conversation-2'
+  // The pane may look before the event comes.
+  await at.clock.advance(1_000)
+  await $.classic.SessionStart({ source: 'clear' })
+  // The engine may raise it twice.
+  await $.classic.SessionStart({ source: 'clear' })
+
+  expect(at.list()).toBe(line('keep') + line('keep', 'conversation-2'))
+  expect(at.order).toEqual(['write'])
+})
+
+for (const locked of ['read', 'write'] as const) {
+  test(`a list that fails to ${locked} at the /clear is set right with the next prompt`, async ($, on) => {
+    const at = await opened($, on, { crew: line('task'), files: NO_RECORD })
+    at.lock.on = locked
+    await clearTo($, at, 'conversation-2')
+    // As it was last, while the list can't be read.
+    expect(await offered($)).toBe(true)
+    at.lock.on = undefined
+    expect(await denied($, READ_CODE)).toStartWith(MASTER_HELD)
+    await compose($)
+    expect(at.list()).toBe(line('task') + line('task', 'conversation-2'))
+  })
+}
+
+test('the types are offered by the list, not by what was known before', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep'), files: NO_RECORD })
+  await clearTo($, at, 'conversation-2')
+  // Another window turned the mode off.
+  at.put(CREW, OTHERS)
+  expect(await offered($)).toBe(false)
+})
+
+test('a resume of the earlier conversation is in the mode as that one was', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep'), files: NO_RECORD })
+  await clearTo($, at, 'conversation-2')
+  await run($, 'agent-mode', 'task')
+  const resumeTo = async (id: string) => {
+    await $.session.end({ reason: 'resume', sessionId: at.session.id, resume: { sessionId: at.session.id } } as never)
+    at.session.id = id
+    await $.classic.SessionStart({ source: 'resume' })
+  }
+  await resumeTo('conversation-1')
+  expect(await denied($, READ_CODE)).toStartWith(MASTER_HELD)
+  // A conversation that never was in the mode isn't, wherever the resume came from.
+  await resumeTo('conversation-9')
+  expect(await call($, READ_CODE)).toEqual(RAN)
+  expect(at.list()).toBe(line('keep') + line('task', 'conversation-2'))
+})
+
+for (const [who, files] of [
+  ['an ordinary session', PLAIN],
+  ['a registered master', { ...PLAIN, [REGISTRY]: REGISTERED }],
+] as const) {
+  test(`a /clear in ${who} writes nothing, says nothing and reads the list as ever`, async ($, on) => {
+    const at = await opened($, on, { crew: OTHERS, files })
+    at.fsCalls.length = 0
+    expect(await clearTo($, at, 'conversation-2')).toEqual([])
+    await at.clock.advance(60_000)
+
+    expect(at.order).toEqual([])
+    expect(at.list()).toBe(OTHERS)
+    expect(at.fsCalls.filter(one => one === `read ${CREW}`)).toHaveLength(1)
+  })
+}
+
+test('two sessions that write the list at once lose no entry', async ($, on) => {
+  const versions = { now: 1, tries: 0 }
+  on('fs.stat', { path: /master-agents\.txt$/ }, () => ({
+    value: { kind: 'file', size: 1, mtimeMs: 1, isLink: false, version: versions.now },
+  }))
+  on('fs.write', { path: /master-agents\.txt$/ }, async (_, e, next) => {
+    versions.tries += 1
+    // Another session's entry lands between this one's look and its write.
+    if (versions.tries === 1) {
+      at.put(CREW, line('keep') + OTHERS)
+      versions.now += 1
+    }
+    if (e.ifVersion !== versions.now) return { value: { isSet: false, version: versions.now } } as never
+    await next(e)
+    versions.now += 1
+    return { value: { isSet: true, version: versions.now } } as never
+  })
+  const at = await opened($, on, { crew: line('keep'), files: NO_RECORD })
+  await clearTo($, at, 'conversation-2')
+
+  expect(versions.tries).toBe(2)
+  expect(at.list()).toBe(line('keep') + line('keep', 'conversation-2') + OTHERS)
+})
+
 // ---------- /agent-mode ----------
 
 const KEEP_SAID = 'Agents now stay and remember their work until the session ends.'
@@ -313,6 +473,124 @@ test('/agent-mode says so when the choice cannot be saved', async ($, on) => {
   for (const args of ['task', '']) {
     expect(await run($, 'agent-mode', args)).toBe('Could not update ~/.claude/master-agents.txt, so nothing changed.')
   }
+})
+
+// ---------- what the model is told in the conversation ----------
+
+const KEPT = 'Master agent: agents in this session are kept. Each one stays and remembers its work until the session ends, but a reviewer always starts fresh.'
+const ONE_TASK = 'Master agent: agents in this session do one task each. One that has reported is gone: start a new one for the next task.'
+const NOT_CHOSEN_YET = "Master agent: the user hasn't chosen yet how agents work in this session. The box comes again when the next agent starts."
+const ENDED = 'Master agent is off in this session now. The note about it in the system prompt no longer holds.'
+const REPLACED = 'Master agent is on in place of master session. The note about master session in the system prompt no longer holds.'
+const toldBy = async ($: Engine, command: string, args = '') => (await answerOf($, command, args)).context ?? []
+
+for (const [pick, was, told] of [
+  ['Keep them', '', KEPT],
+  ['Per task', '', ONE_TASK],
+  ['', '', NOT_CHOSEN_YET],
+  ['', line('task'), ONE_TASK],
+] as const) {
+  test(`turning the mode on tells the model how agents work: "${pick}"${was && ', chosen before'}`, async ($, on) => {
+    const at = await opened($, on, { crew: was })
+    at.user.pick = pick
+    expect(await answerOf($, ON)).toEqual({ text: 'The skill runs.', context: [told] })
+  })
+}
+
+test('what the skill itself tells the model stays', async ($, on) => {
+  on('command.run', { command: ON }, () => ({ text: 'The skill runs.', context: ['From the skill.'] }))
+  await opened($, on)
+  expect(await toldBy($, ON)).toEqual(['From the skill.', NOT_CHOSEN_YET])
+})
+
+for (const [args, pick, was, told] of [
+  ['keep', '', 'task', [KEPT]],
+  ['task', '', 'ask', [ONE_TASK]],
+  ['', 'Per task', 'keep', [ONE_TASK]],
+  ['keep', '', 'keep', undefined],
+  ['', 'Keep them', 'keep', undefined],
+  ['', '', 'ask', undefined],
+  ['forever', '', 'keep', undefined],
+] as const) {
+  test(`/agent-mode "${args}" with ${was} on and "${pick}" picked tells the model ${told ? 'the change' : 'nothing'}`, async ($, on) => {
+    const at = await opened($, on, { crew: line(was) })
+    at.user.pick = pick
+    // Its text is for the person alone, so that the model hears a change once.
+    expect(await answerOf($, 'agent-mode', args)).toMatchObject({ isTextDisplayOnly: true })
+    at.put(CREW, line(was))
+    expect((await answerOf($, 'agent-mode', args)).context).toEqual(told && [...told])
+  })
+}
+
+test('a mode that ends is told to the model, once', async ($, on) => {
+  await opened($, on, { crew: line('keep') })
+  expect(await toldBy($, ON, 'off')).toEqual([ENDED])
+  expect(await answerOf($, ON, 'off')).toEqual({
+    text: 'Master agent is off here. Agents still at work finish their task within their limits.',
+  })
+  expect(await toldBy($, 'agent-mode', 'keep')).toEqual([])
+})
+
+for (const command of ['master-session:master-session', 'master-session']) {
+  test(`/${command} tells the model that master agent ended, only when it was on`, async ($, on) => {
+    await opened($, on, { crew: line('keep') })
+    expect(await answerOf($, command)).toEqual({ text: 'The skill runs.', context: [ENDED] })
+    expect(await answerOf($, command)).toEqual({ text: 'The skill runs.' })
+  })
+}
+
+test('master agent in place of master session is told to the model', async ($, on) => {
+  await opened($, on, { files: { ...PLAIN, [REGISTRY]: REGISTERED } })
+  expect(await toldBy($, ON)).toEqual([REPLACED, NOT_CHOSEN_YET])
+  expect(await toldBy($, ON)).toEqual([NOT_CHOSEN_YET])
+})
+
+const rowOf = (text: string) => ({ door: 'note', message: { type: 'user', content: [{ type: 'text', text }] } })
+
+test("the box answered at an agent's start is told to the model, once", async ($, on) => {
+  const session = mock.session(on)
+  const at = await opened($, on, { crew: line('ask') })
+  await expect(started($, 'explorer')).rejects.toThrow()
+  expect(session.appended()).toEqual([])
+
+  at.user.pick = 'Per task'
+  await started($, 'explorer')
+  await started($, 'analyst', '02')
+  expect(session.appended()).toMatchObject([rowOf(ONE_TASK)])
+  expect(session.appended()).toHaveLength(1)
+})
+
+test('the box answered at a message is told to the model', async ($, on) => {
+  const session = mock.session(on)
+  const at = await opened($, on, { crew: line('keep') })
+  const id = await waiting($, at, 'explorer')
+  at.put(CREW, line('ask'))
+  at.user.pick = 'Keep them'
+  await call($, moreWork(id, 'explorer'))
+  expect(session.appended()).toMatchObject([rowOf(KEPT)])
+  expect(session.appended()).toHaveLength(1)
+})
+
+for (const [mode, told] of [['keep', KEPT], ['task', ONE_TASK], ['ask', NOT_CHOSEN_YET]] as const) {
+  test(`a new conversation after a /clear is told how agents work: ${mode}`, async ($, on) => {
+    const at = await opened($, on, { crew: line(mode), files: NO_RECORD })
+    expect(await clearTo($, at, 'conversation-2')).toEqual([told])
+  })
+
+  test(`a conversation that was compacted is told again: ${mode}`, async ($, on) => {
+    await opened($, on, { crew: line(mode) })
+    expect((await $.classic.SessionStart({ source: 'compact' })).additionalContext).toEqual([told])
+  })
+}
+
+test('an agent that is compacted is told nothing of it', async ($, on) => {
+  await opened($, on, { crew: line('keep') })
+  expect(await $.classic.SessionStart({ source: 'compact', agent_id: 'agent-1' } as never)).toEqual({})
+})
+
+test('a session outside the mode is told nothing when it is compacted', async ($, on) => {
+  await opened($, on, { crew: OTHERS })
+  expect(await $.classic.SessionStart({ source: 'compact' })).toEqual({})
 })
 
 // ---------- the guard ----------
@@ -474,25 +752,32 @@ test('in a session without the mode a call reads its list once, and looks no age
 
 // ---------- the note to the model ----------
 
-const noteFor = (how: string) => ({
+const NOTE = {
   id: 'master-session:agents',
   scope: 'session',
   text: `# Master agent
 This session is in master agent mode. Follow the master-agent skill: load it with the Skill tool now
 if it is not loaded yet. You plan, hand out work and answer the user; you open and edit only .md files
-and run no command. Agents in this session: ${how}.`,
-})
+and run no command. The conversation says how agents work here, and when that changes or the mode ends:
+the newest message about it holds.`,
+}
 
-for (const [mode, how] of [
-  ['keep', 'kept until the session ends'],
-  ['task', 'one task each'],
-  ['ask', 'not chosen yet'],
-] as const) {
-  test(`the note says how agents work: ${mode}`, async ($, on) => {
+// Once sent, the prompt of a conversation stays as it is, so nothing that changes is in it.
+for (const mode of ['keep', 'task', 'ask']) {
+  test(`the note is the same however agents work: ${mode}`, async ($, on) => {
     await opened($, on, { crew: line(mode) })
-    expect(await compose($)).toEqual([noteFor(how)])
+    expect(await compose($)).toEqual([NOTE])
   })
 }
+
+test("the master's note goes to no agent", async ($, on) => {
+  await opened($, on, { crew: line('keep'), files: SUB })
+  const own = ['master-session:agents', 'master-session:sub-session']
+  expect((await compose($, ['Read', 'Agent', 'SendMessage'])).map(section => section.id)).toEqual(own)
+  // An agent of ours can start none, and a teammate is given its lead's prompt.
+  expect(await compose($, ['Read', 'Bash'])).toEqual([])
+  expect(await compose($, ['Read', 'Agent'], ['teammate'])).toEqual([])
+})
 
 test('a sub-session in the mode keeps its own note as well', async ($, on) => {
   await opened($, on, { crew: line('keep'), files: SUB })

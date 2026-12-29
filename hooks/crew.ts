@@ -28,7 +28,7 @@ import {
   takenReason,
 } from './crew-brief'
 import { typeOf } from './crew-guard'
-import { askMode, crewMode, modeNow } from './crew-mode'
+import { MODE_TOLD, askMode, carryCrewMode, crewMode, modeNow, noteEnd, tellMode } from './crew-mode'
 import { norm } from './guard'
 import { swapPlan } from './sessions'
 
@@ -192,8 +192,11 @@ async function chooseMode(
   asking = signal
   try {
     const mode = await askMode($)
+    if (!mode) return { deny: NOT_CHOSEN }
     if (mode === 'task') await letGo($).catch(() => undefined)
-    return mode ? { mode } : { deny: NOT_CHOSEN }
+    // Not waited for: the call that this belongs to goes first.
+    tellMode($, mode).catch(() => undefined)
+    return { mode }
   } catch (error) {
     return { deny: failedReason(error) }
   } finally {
@@ -461,19 +464,42 @@ export function hookCrew(on: Parameters<Register>[0]): void {
     return { ...answer, text: [answer.text.trim(), missingNote(missing)].filter(Boolean).join('\n\n') }
   })
 
-  for (const source of ['clear', 'resume', 'fork'] as const) {
+  // A /clear ends one conversation, and the same session goes on in another.
+  on('session.end', ($, e, next) => {
+    noteEnd(e.sessionId, e.reason === 'clear')
+
+    return next(e)
+  })
+
+  // A new conversation hasn't been told how agents work, and a summary can leave it out.
+  for (const source of ['clear', 'compact'] as const) {
     on('classic.SessionStart', { source }, async ($, e, next) => {
       const started = await next(e)
-      await forgetEarlier($, source === 'clear').catch(() => undefined)
+      // An agent's own conversation is compacted too.
+      if (e.agent_id !== undefined) return started
+      const isCleared = source === 'clear'
+      if (isCleared) await forgetEarlier($, true).catch(() => undefined)
+      const mode = await (isCleared ? carryCrewMode($) : modeNow($)).catch(() => null)
+      if (mode === null) return started
+
+      return { ...started, additionalContext: [...(started.additionalContext ?? []), MODE_TOLD[mode]] }
+    })
+  }
+
+  for (const source of ['resume', 'fork'] as const) {
+    on('classic.SessionStart', { source }, async ($, e, next) => {
+      const started = await next(e)
+      await forgetEarlier($, false).catch(() => undefined)
 
       return started
     })
   }
 
-  // Other sessions don't see the types.
+  // Other sessions don't see the types. What was known last counts only while the list can't be read.
   on('agent.offer', async ($, e, next) => {
-    if (typeOf(e.agent) === null || (await modeNow($, true).catch(() => null)) !== null) return next(e)
+    if (typeOf(e.agent) === null) return next(e)
+    const mode = await crewMode($).catch(() => modeNow($)).catch(() => null)
 
-    return { isOffered: false }
+    return mode === null ? { isOffered: false } : next(e)
   })
 }

@@ -22,12 +22,12 @@
 //                that started sub-sessions (its transcript holds start_session)
 // A master's groups are the notes folders its transcript mentions.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { CommandRunResult, EngineInterface, PromptComposeInput, Register } from 'claude-code'
 
 import type { AgentMode, AgentWork, Me, Role } from '../types'
 import { hookCrew, letGo, memberOf, members } from './crew'
-import { MODE_REASON, agentVerdict, masterVerdict, type MasterAt } from './crew-guard'
-import { askMode, crewMode, modeNow, renewCrewMode, setCrewMode, type CrewMode } from './crew-mode'
+import { AGENT_TOOLS, MODE_REASON, agentVerdict, masterVerdict, type MasterAt } from './crew-guard'
+import { MODE_TOLD, askMode, crewMode, modeNow, renewCrewMode, setCrewMode } from './crew-mode'
 import { MODE_NAMES } from './crew-view'
 import { addTouch, applyPlan, touchOf } from './parse'
 import {
@@ -361,31 +361,44 @@ async function enterCrew($: EngineInterface) {
   roleChanged($)
 }
 
-/** Turns master agent off. Agents at work go on within their limits; those that wait are let go. */
-async function leaveCrew($: EngineInterface) {
-  if (!(await crewMode($))) return
+/** Turns master agent off, and answers whether it was on. Agents at work go on within their limits; those that wait are let go. */
+async function leaveCrew($: EngineInterface): Promise<boolean> {
+  if (!(await crewMode($))) return false
   await setCrewMode($, null)
   await letGo($).catch(() => undefined)
   roleChanged($)
+
+  return true
 }
 
-/** What /agent-mode answers, after it has done what it was asked. */
-async function answerAgentMode($: EngineInterface, args: string): Promise<string> {
+/** The answer to a command, with what the model is to know besides. */
+const withContext = (ran: CommandRunResult, ...told: string[]): CommandRunResult =>
+  told.length === 0 ? ran : { ...ran, context: [...(ran.context ?? []), ...told] }
+
+/** What /agent-mode answers, after it has done what it was asked, and the mode when that changed it. */
+async function answerAgentMode($: EngineInterface, args: string): Promise<{ text: string; changed?: AgentMode }> {
   const mode = await crewMode($)
-  if (!mode) return "Master agent isn't on here. Turn it on with /master-session:master-agent."
+  if (!mode) return { text: "Master agent isn't on here. Turn it on with /master-session:master-agent." }
+  const changedTo = (chosen: AgentMode) => ({
+    text: MODE_CHANGED[chosen],
+    ...(chosen === mode ? {} : { changed: chosen }),
+  })
   const word = args.trim().toLowerCase()
   if (word === 'keep' || word === 'task') {
     await setCrewMode($, word)
     await modeChosen($, word)
-    return MODE_CHANGED[word]
+    return changedTo(word)
   }
-  if (word !== '') return 'Use /agent-mode keep or /agent-mode task.'
+  if (word !== '') return { text: 'Use /agent-mode keep or /agent-mode task.' }
   const chosen = await chooseMode($)
-  if (chosen) return MODE_CHANGED[chosen]
+  if (chosen) return changedTo(chosen)
 
-  return mode === 'ask'
-    ? 'Nothing chosen yet. The box comes again before the next agent starts.'
-    : `Nothing changed: agents work "${MODE_NAMES[mode]}".`
+  return {
+    text:
+      mode === 'ask'
+        ? 'Nothing chosen yet. The box comes again before the next agent starts.'
+        : `Nothing changed: agents work "${MODE_NAMES[mode]}".`,
+  }
 }
 
 // ---------- master agent: the guard ----------
@@ -426,18 +439,24 @@ async function judgeCrew($: EngineInterface, tool: string, args: Record<string, 
 
 // ---------- the notes to the model ----------
 
-const MODE_NOTES: Record<CrewMode, string> = {
-  keep: 'kept until the session ends',
-  task: 'one task each',
-  ask: 'not chosen yet',
-}
-const crewNote = (mode: CrewMode) =>
-  [
-    '# Master agent',
-    'This session is in master agent mode. Follow the master-agent skill: load it with the Skill tool now',
-    'if it is not loaded yet. You plan, hand out work and answer the user; you open and edit only .md files',
-    `and run no command. Agents in this session: ${MODE_NOTES[mode]}.`,
-  ].join('\n')
+/** The same whatever the user chose: a conversation that has begun isn't sent another one. */
+const CREW_NOTE = [
+  '# Master agent',
+  'This session is in master agent mode. Follow the master-agent skill: load it with the Skill tool now',
+  'if it is not loaded yet. You plan, hand out work and answer the user; you open and edit only .md files',
+  'and run no command. The conversation says how agents work here, and when that changes or the mode ends:',
+  'the newest message about it holds.',
+].join('\n')
+const CREW_ENDED = 'Master agent is off in this session now. The note about it in the system prompt no longer holds.'
+const MASTER_REPLACED =
+  'Master agent is on in place of master session. The note about master session in the system prompt no longer holds.'
+
+/**
+ * Whether a prompt can be an agent's: nothing in the event says so outright. A
+ * teammate is given its lead's prompt, and an agent of ours has no tool to start others.
+ */
+const isForAgent = ({ tools, traits }: PromptComposeInput) =>
+  traits.includes('teammate') || (tools.length > 0 && !tools.some(tool => AGENT_TOOLS.has(tool)))
 
 const MASTER_NOTE = [
   '# Master session',
@@ -514,7 +533,8 @@ export const register: Register = on => {
         }
       }
       // Left first, so that the session is never on both lists.
-      if (await crewMode($).catch(() => null)) {
+      const isInCrew = (await crewMode($).catch(() => null)) !== null
+      if (isInCrew) {
         const isLeft = await leaveCrew($).then(
           () => true,
           () => false,
@@ -523,7 +543,7 @@ export const register: Register = on => {
       }
       await setMaster($, true).catch(() => undefined)
 
-      return next(e)
+      return isInCrew ? withContext(await next(e), CREW_ENDED) : next(e)
     })
   }
 
@@ -533,16 +553,12 @@ export const register: Register = on => {
   for (const command of ['master-session:master-agent', 'master-agent']) {
     on('command.run', { command }, async ($, e, next) => {
       if (/^off\b/i.test(e.args.trim())) {
-        const isOff = await leaveCrew($).then(
-          () => true,
-          () => false,
-        )
-        return {
-          text: isOff
-            ? 'Master agent is off here. Agents still at work finish their task within their limits.'
-            : CREW_STILL_ON,
-        }
+        const wasOn = await leaveCrew($).catch(() => null)
+        if (wasOn === null) return { text: CREW_STILL_ON }
+        const text = 'Master agent is off here. Agents still at work finish their task within their limits.'
+        return withContext({ text }, ...(wasOn ? [CREW_ENDED] : []))
       }
+      const wasMaster = await isRegistered($).catch(() => false)
       const isOn = await enterCrew($).then(
         () => true,
         () => false,
@@ -551,17 +567,22 @@ export const register: Register = on => {
       if (!isOn) return { text: 'Could not update ~/.claude/master-agents.txt, so master agent is not on here.' }
       // Without an answer the box comes again before the first agent.
       await chooseMode($).catch(() => undefined)
+      const ran = await next(e)
+      const mode = await modeNow($).catch(() => null)
 
-      return next(e)
+      return withContext(ran, ...(wasMaster ? [MASTER_REPLACED] : []), ...(mode ? [MODE_TOLD[mode]] : []))
     })
   }
 
-  // Unlike /subs, its answer is for the model as well: it hands out work by it.
-  on('command.run', { command: 'agent-mode' }, async ($, e) => ({
-    text: await answerAgentMode($, e.args).catch(
-      () => 'Could not update ~/.claude/master-agents.txt, so nothing changed.',
-    ),
-  }))
+  // Its text is for the person. The model hands out work by the mode, so it is told of a change.
+  on('command.run', { command: 'agent-mode' }, async ($, e) => {
+    const { text, changed } = await answerAgentMode($, e.args).catch(() => ({
+      text: 'Could not update ~/.claude/master-agents.txt, so nothing changed.',
+      changed: undefined,
+    }))
+
+    return withContext({ text, isTextDisplayOnly: true }, ...(changed ? [MODE_TOLD[changed]] : []))
+  })
 
   // A registered master is told to follow the skill (the skill triggers only
   // there); a sub-session is asked to keep the task list the master reads. On
@@ -570,12 +591,13 @@ export const register: Register = on => {
     const composed = await next(e)
     const mode = await crewMode($).catch(() => null)
     if (mode) {
+      if (isForAgent(e)) return composed
       await renewCrewMode($).catch(() => undefined)
       const { role } = await read($, me)
       return {
         sections: [
           ...composed.sections,
-          { id: 'master-session:agents', text: crewNote(mode), scope: 'session' },
+          { id: 'master-session:agents', text: CREW_NOTE, scope: 'session' },
           ...(role === 'sub'
             ? [{ id: 'master-session:sub-session', text: SUB_SESSION_NOTE, scope: 'session' } as const]
             : []),

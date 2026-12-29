@@ -447,7 +447,7 @@ resume.
   another session. A sub-session whose master isn't found yet looks again every 30 seconds,
   except while the pane is off
 - in every session, for the guard: the registry file and master agent's list on each tool call and
-  each time the system prompt is put together. If a master is registered and the app doesn't list
+  each time the system prompt is put together. If either list has an entry and the app doesn't list
   this conversation, the app's records too, at most every 30 seconds
 
 **Writes:**
@@ -455,7 +455,8 @@ resume.
 - **The registry**, `~/.claude/master-sessions.txt`: the list of master sessions, changed only when
   you register a session or hand the role back (and to renew an entry's date while it is in use).
 - **Master agent's list**, `~/.claude/master-agents.txt`: the sessions in that mode and how their
-  agents work, changed when you turn the mode on or off or choose (and to renew an entry's date).
+  agents work, changed when you turn the mode on or off or choose, and after a `/clear` in that mode
+  (and to renew an entry's date).
 - **Status files**, in `~/.claude/master-session-live/` (or under `CLAUDE_CONFIG_DIR`): one for
   each master and sub-session, for the panes and `/subs` of the group to read. A session outside
   any group writes none.
@@ -487,6 +488,8 @@ resume.
   their briefs, and holds one back from ending until its handover file is written
 - it adds a short section to the system prompt: in a master of either mode, a reminder of the
   skill; in a sub-session, a note to keep its task list current
+- in master agent, it adds a line to the conversation when you choose or change how agents work, after
+  a `/clear` or a compaction, and when the mode ends
 - it opens the pane in a master of either mode and in a sub-session, unless the pane is off, and
   closes it when you turn it off
 - it adds the `/subs`, `/sub-sessions` and `/agent-mode` commands
