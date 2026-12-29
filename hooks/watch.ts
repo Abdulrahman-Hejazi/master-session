@@ -5,10 +5,11 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Dot, Group, LiveStatus, Me } from '../types'
-import { MAX_OTHERS, crewNow, keyOf, modeNow, withCrew, type Crew } from './crew-view'
+import { modeNow } from './crew-mode'
+import { MAX_OTHERS, crewNow, keyOf, withCrew, type Crew } from './crew-view'
 import { GLIDE_MS } from './diagram'
 import { LOAD_MS } from './frames'
-import { fromTranscript, inGroup, parseStatus, settle } from './live'
+import { fromTranscript, inGroup, isAgent, parseStatus, settle } from './live'
 import { liveFileName } from './publish'
 import { liveDir, readUnpublished, type AppSessions, type Self, type Started } from './sessions'
 import { readSettings, type Settings } from './settings'
@@ -212,8 +213,8 @@ function isAbove(me: Self, { status }: Seen, all: Seen[], records: Records | nul
   return me.startedIn === undefined && me.groups.includes(appId) && !me.groups.includes(startedIn ?? '')
 }
 
-/** The group around the session `ownId`, without its dots. */
-function groupOf(reader: Reader, ownId: string, now: number): Omit<Group, 'dots'> {
+/** The group around the session `ownId`, without its dots, and with at most `max` others. */
+function groupOf(reader: Reader, ownId: string, now: number, max: number): Omit<Group, 'dots'> {
   const { records } = reader
   const all = sessionsOf(reader)
   const ownAppId = records?.self.appId ?? ''
@@ -234,7 +235,7 @@ function groupOf(reader: Reader, ownId: string, now: number): Omit<Group, 'dots'
   const others = around
     .filter(one => one !== middle && (isKept(one) || now - one.activeAt <= QUIET_MS))
     .sort((a, b) => Number(isKept(b)) - Number(isKept(a)) || newestFirst(a, b))
-    .slice(0, MAX_OTHERS)
+    .slice(0, max)
     // An order of their own: who was active last changes with every sign of life.
     .sort((a, b) => (keyOf(a.status) < keyOf(b.status) ? -1 : 1))
   const shown = ({ status }: Seen): LiveStatus => ({
@@ -286,12 +287,19 @@ function addDots(reader: Reader, members: LiveStatus[], now: number): boolean {
 
 // ---------- one read, and following ----------
 
-/** What a pane would draw differently: not the times, nor messages sent, which show as dots. */
-const drawnPart = ({ me, center, others, crew }: Omit<Group, 'dots'>) => {
+/**
+ * What a pane would draw differently: not the times, nor messages sent, which show as dots.
+ * An agent's files and memory change all the time and show in its details alone: `opened` names whose are open.
+ */
+const drawnPart = ({ me, center, others, crew }: Omit<Group, 'dots'>, opened: string | null) => {
   const part = (status: LiveStatus) => ({
     ...status,
     at: 0,
     messages: status.messages.filter(one => one.direction === 'received'),
+    ...(isAgent(status) && {
+      files: keyOf(status) === opened ? status.files.map(one => ({ ...one, at: 0 })) : [],
+      context: keyOf(status) === opened ? status.context : null,
+    }),
   })
 
   return JSON.stringify([me, center && part(center), others.map(part), crew])
@@ -305,7 +313,7 @@ function groupNow(
   crew: Crew | null,
 ): { group: Group; hasNewDot: boolean } {
   const named = crew && { ...crew, own: { ...crew.own, title: titleOf(crew.own, reader.records) } }
-  const people = withCrew(groupOf(reader, ownId, now), named)
+  const people = withCrew(groupOf(reader, ownId, now, crew ? Infinity : MAX_OTHERS), named)
   const hasNewDot = addDots(reader, people.center ? [people.center, ...people.others] : people.others, now)
 
   return { group: { ...people, dots: reader.dots }, hasNewDot }
@@ -323,7 +331,6 @@ export async function readGroup(
     await readFiles($, reader.files)
   }
   reader.records = await readRecords($, now, publishedIn(reader))
-
   await modeNow($, true)
 
   return groupNow(reader, await $.session.id(), now, await crewNow($, now)).group
@@ -331,13 +338,15 @@ export async function readGroup(
 
 /**
  * Follows the group while the pane is shown, and tells of each change that
- * would be drawn, of the group or of the motion setting.
+ * would be drawn, of the group or of the motion setting. `openedNow` names the
+ * session whose details are open.
  */
 export function watchGroup(
   $: EngineInterface,
   onChange: (group: Group, settings: Settings) => void,
   whenClosed?: () => void,
   whenOpen?: (isShown: boolean) => void | Promise<void>,
+  openedNow: () => Promise<string | null> = async () => null,
 ): { stop: () => void } {
   const reader = newReader()
   let drawn = ''
@@ -361,7 +370,7 @@ export function watchGroup(
     const crew = await crewNow($, startedAt)
     // Read again: a dot sets off when it is seen, not when a slow read began.
     const { group, hasNewDot } = groupNow(reader, ownId, await $.clock.now(), crew)
-    const part = `${settings.motion}${drawnPart(group)}`
+    const part = `${settings.motion}${drawnPart(group, await openedNow())}`
     if (isStopped || (part === drawn && !hasNewDot)) return
     drawn = part
     onChange(group, settings)

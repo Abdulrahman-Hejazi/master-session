@@ -9,7 +9,7 @@ import type { Group, LiveState, LiveStatus, Me, WorkView } from '../types'
 import { MODE_NAMES, keyOf } from './crew-view'
 import { GLIDE_MS, drawDiagram, sizeIn, type Placed, type Scene } from './diagram'
 import { LOAD_MS, framesAt, type Drawing, type Frames } from './frames'
-import { isAppId, stateText } from './live'
+import { isAppId, isStartedBy, stateText } from './live'
 import {
   STATE_COLOR,
   STEP_MARK,
@@ -92,6 +92,7 @@ export function followDiagram($: EngineInterface, whenOpen: (isShown: boolean) =
       else keepDots()
       await whenOpen(isShown)
     },
+    () => read($, opened),
   )
 }
 
@@ -174,13 +175,11 @@ async function switchMotion($: EngineInterface, isOn: boolean) {
   }
 }
 
-/** Whether this session started the other: its brief says so, or where that is not known, a start_session call's title. */
+/** Whether this session started the other. */
 function isStartedHere({ ownId, center, others }: Group, status: LiveStatus): boolean {
   const own = [center, ...others].find(one => one?.id === ownId)
-  if (!own) return false
-  if (status.startedIn !== undefined) return own.appId !== '' && status.startedIn === own.appId
 
-  return own.startedTitles.includes(status.title)
+  return own ? isStartedBy(own, status) : false
 }
 
 /** Has the app show the session. A missing tool, a refusal, an error and no answer all leave the same line. */

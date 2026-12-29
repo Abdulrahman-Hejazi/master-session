@@ -1,7 +1,7 @@
 // The diagram of a session group: where each node goes, and the SVG that
 // draws it. Pure, so the tests can hold it.
 import type { Dot, LiveStatus } from '../types'
-import { stateText } from './live'
+import { isAgent, stateText } from './live'
 import { progressOf } from './parse'
 
 type Box = { x: number; y: number; width: number; height: number }
@@ -39,7 +39,7 @@ const EDGE = 4
 const NAME_SIZE = 12.5
 const TEXT_SIZE = 11.5
 const LINE = 13
-/** Three lines: the name, the state, and a mark such as "this session". */
+/** Three lines: the name, the state, and a mark such as "this session", or for an agent its type, its task and the state. */
 const LABEL_HEIGHT = 3 * LINE + 1
 
 /** From one row of nodes to the next: a node, its label and the next one's glow never touch. */
@@ -154,8 +154,8 @@ function emsOf(character: string): number {
 }
 
 /** The name, cut where it would leave its label's box. */
-function fit(name: string, room: number): string {
-  let left = room / NAME_SIZE
+function fit(name: string, room: number, size = NAME_SIZE): string {
+  let left = room / size
   const widths = charactersOf(name).map(emsOf)
   if (widths.reduce((sum, one) => sum + one, 0) <= left) return name
   left -= emsOf('…')
@@ -232,13 +232,19 @@ function lineOf(from: Placed, to: Placed, classes: string, style = ''): string {
 const textOf = (kind: string, x: number, y: number, text: string) =>
   `<text class="${kind}" x="${x}" y="${y}">${escape(text)}</text>`
 
+/** A session's name. An agent's is its type, whole, with its task below: together they would hardly fit. */
+function titleLines(status: LiveStatus, room: number): [string, string][] {
+  if (!isAgent(status)) return [['name', fit(nameOf(status), room)]]
+  const [type = '', ...rest] = status.title.split(': ')
+  const task = clean(rest.join(': '))
+
+  return [['name', clean(type)], ...(task ? [['mark', fit(task, room, TEXT_SIZE)] as [string, string]] : [])]
+}
+
 /** The words under or over a node, its lines next to the circle. */
 function labelText(node: Placed, status: LiveStatus, mark: string): string {
   const { x, y, width } = node.label
-  const lines: [string, string][] = [
-    ['name', fit(nameOf(status), width)],
-    ['state', stateText(status)],
-  ]
+  const lines: [string, string][] = [...titleLines(status, width), ['state', stateText(status)]]
   if (mark) lines.push(['mark', mark])
   const first = y < node.y ? y + LABEL_HEIGHT - lines.length * LINE : y
 

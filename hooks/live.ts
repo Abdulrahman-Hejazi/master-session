@@ -7,6 +7,10 @@ import { stepsOf } from './parse'
 /** Whether this is an app session's id: a message's address and a status file can hold anything. */
 export const isAppId = (id: unknown): id is string => typeof id === 'string' && /^local_[\w-]+$/.test(id)
 
+/** An agent's id in place of an app id, so that nothing offers to open it. */
+export const AGENT_APP_ID = 'agent_'
+export const isAgent = (status: LiveStatus) => status.appId.startsWith(AGENT_APP_ID)
+
 /** A working session silent this long (no refresh of its file) shows as idle. */
 export const STALE_MS = 180_000
 /** One that waits for an OK or an answer keeps its state for longer: the person may be away. */
@@ -158,6 +162,13 @@ export function inGroup(
   if (me.role === 'master') return me.startedTitles.includes(other.title)
 
   return me.role === 'sub' && other.role === 'master' && other.startedTitles.includes(me.title)
+}
+
+/** Whether `own` started the other: its brief says so, or where that is not known, a start_session call's title. */
+export function isStartedBy(own: LiveStatus, other: LiveStatus): boolean {
+  if (other.startedIn !== undefined) return own.appId !== '' && other.startedIn === own.appId
+
+  return own.startedTitles.includes(other.title)
 }
 
 /**

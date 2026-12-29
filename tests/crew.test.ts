@@ -48,6 +48,7 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
   const at = {
     clock,
     cwd,
+    conversation: `conversation-${n}`,
     a1: `a1-${n}`,
     a2: `a2-${n}`,
     agents: [] as Partial<AgentInfo>[],
@@ -79,7 +80,7 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
     return {
       clock: { now: async () => clock.now() },
       env: { get: async (name: string) => env[name] },
-      session: { id: async () => `conversation-${n}`, cwd: async () => cwd },
+      session: { id: async () => at.conversation, cwd: async () => cwd },
       fs: {
         list: async (path: string) => disk.list(path),
         read: async (path: string) => {
@@ -382,6 +383,7 @@ test('an accepted agent gets the changed brief, runs in the background and is a 
   expect(await at.members()).toEqual([
     {
       id: at.a1,
+      conversation: at.conversation,
       type: 'explorer',
       task: 'refunds',
       address: `name-${at.a1}`,
@@ -1135,6 +1137,18 @@ test('after a /clear only agents at work are left, and are gone once they end', 
   expect(await at.member(at.a2)).toMatchObject({ state: 'idle', isGone: true })
 })
 
+test('a resume into another conversation does as a /clear, and one of the same keeps the agents', async (_, on) => {
+  const { at } = await waitingAgent(on)
+  await at.spawn({ prompt: brief(`${TOPIC}/02-explorer.md`) }, at.a2)
+  const resume = () => at.raise('classic.SessionStart', { source: 'resume' }, () => ({}))
+  await resume()
+  expect(await at.members()).toMatchObject([{ id: at.a1, isGone: false }, { id: at.a2, isGone: false }])
+
+  at.conversation = `other-${at.conversation}`
+  await resume()
+  expect(await at.members()).toMatchObject([{ id: at.a2, state: 'working', isGone: true }])
+})
+
 test('a late event does not bring back an agent that a /clear left out', async (_, on) => {
   const { at } = await waitingAgent(on)
   await at.clear()
@@ -1182,6 +1196,8 @@ test('the eight types are offered only while the mode is on, and others always',
 
 test('while the list of sessions cannot be read and was not before, the mode counts as off', async (_, on) => {
   const at = await host(on)
+  // Saving the mode made it known; with another session's in its place this one is as after a new start.
+  await host(on)
   at.fails = call => call === 'read' || call === 'exists'
 
   expect((await at.spawn({ subagentType: 'Explore' })).passed.length).toBe(1)

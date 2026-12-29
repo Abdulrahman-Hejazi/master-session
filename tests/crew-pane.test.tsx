@@ -3,11 +3,13 @@
 import type { RenderSurface } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
+import { TYPES } from '../hooks/crew-guard'
 import { memberStatus, withCrew } from '../hooks/crew-view'
+import { drawDiagram } from '../hooks/diagram'
 import { LOAD_MS } from '../hooks/frames'
 import { stateText } from '../hooks/live'
 import type { AgentType, AgentWork, Group, LiveStatus, Member } from '../types'
-import { APP, GROUP, HOUR, LIVE, PROJECT, RECORDS, REGISTRY, SUB, T0, prompt, record, slashes, starts, status, world, type Engine, type On } from './world'
+import { APP, BRIEF, GROUP, HOUR, LIVE, PROJECT, RECORDS, REGISTRY, SUB, T0, prompt, record, slashes, starts, status, world, type Engine, type On } from './world'
 
 const CREW = 'C:/cfg/master-agents.txt'
 const FOLDER = 'D:/code/shop'
@@ -20,6 +22,7 @@ const line = (mode: string, id = 'conversation-1') => `${id}\t${TODAY}\t${mode}\
 
 const MEMBER: Member = {
   id: 'a1',
+  conversation: 'own',
   type: 'implementer',
   task: 'refunds',
   address: 'refunds-name',
@@ -122,6 +125,26 @@ test('in a sub-session its own master is one more circle, and no other sub-sessi
   expect(ids(withCrew({ ...before, center: null }, { mode: 'keep', own: OWN, members: [] }))).toEqual([])
 })
 
+test('a sub-session that started sessions itself keeps its own master and those alone', () => {
+  const own: LiveStatus = { ...OWN, role: 'master', startedIn: GROUP, startedTitles: ['by-name'] }
+  const others = [
+    session('platform', { appId: GROUP, role: 'master', at: T0 - 9 * HOUR }),
+    session('search', { startedIn: GROUP }),
+    session('mine', { startedIn: APP }),
+    session('by-name'),
+    session('unknown'),
+  ]
+  const before: People = { me: { role: 'master', groups: [GROUP, APP] }, ownId: 'own', center: own, others }
+  const group = withCrew(before, { mode: 'keep', own, members: [agent('a1')] })
+  expect(ids(group)).toEqual(['a1', 'by-name', 'mine', 'platform'])
+  expect(group.center?.startedIn).toBe(GROUP)
+
+  const members = Array.from({ length: 12 }, (_, at) => agent(`a${at}`, { state: 'working' }))
+  const full = ids(withCrew(before, { mode: 'keep', own, members }))
+  expect(full).toHaveLength(12)
+  expect(full).toContain('platform')
+})
+
 test('at most 12 stand around it: who works or waits, then the latest, and always its own master', () => {
   const idle = Array.from({ length: 12 }, (_, at) => agent(`idle-${at}`, { at: T0 - at * 1000 }))
   const busy = [
@@ -134,6 +157,68 @@ test('at most 12 stand around it: who works or waits, then the latest, and alway
   expect(shown).toHaveLength(12)
   expect(shown).toEqual(expect.arrayContaining(['works', 'failed', 'platform', 'idle-0', 'idle-8']))
   expect(shown).not.toContain('idle-9')
+})
+
+// ---------- an agent's name in the drawing ----------
+
+/** The words at each node of a drawing, line by line, with their heights. */
+function wordsIn(source: string) {
+  return source.split('<g class="node ').slice(1).map(node =>
+    [...node.matchAll(/<text class="(name|mark|state)" x="[^"]*" y="([^"]*)">([^<]*)</g)].map(
+      ([, kind = '', y = '', text = '']) => ({ kind, y: Number(y), text }),
+    ),
+  )
+}
+const sceneOf = (others: LiveStatus[], width = 320) => ({
+  center: { ...OWN, role: 'master' as const }, others, ownId: 'own', dots: [], motion: 'still' as const, width, now: T0,
+})
+
+test('an agent has its type as its name, and its task on a line below', () => {
+  const others = [agent('a1', { title: 'implementer: refunds' }), session('web', { title: 'implementer: refunds' })]
+  const { source, alt } = drawDiagram(sceneOf(others))
+  const [, ofAgent = [], ofSession = []] = wordsIn(source)
+  expect(ofAgent.map(({ kind, text }) => [kind, text])).toEqual([['name', 'implementer'], ['mark', 'refunds'], ['state', 'Idle']])
+  // A session of that very name is drawn as ever.
+  expect(ofSession.map(({ kind, text }) => [kind, text])).toEqual([['name', 'implementer: r…'], ['state', 'Idle']])
+  expect(alt).toContain('implementer: refunds: Idle. implementer: refunds: Idle.')
+})
+
+test('an agent without a task has no empty line', () => {
+  const { source } = drawDiagram(sceneOf([agent('a1', { title: 'tester: ' })]))
+  expect(wordsIn(source)[1]?.map(one => one.text)).toEqual(['tester', 'Idle'])
+})
+
+test('with 12 around the middle, three lines stay in their place at any width', () => {
+  for (const width of [320, 420, 600]) {
+    for (const count of [1, 2, 7, 12]) {
+      const others = Array.from({ length: count }, (_, at) =>
+        agent(`a${at}`, { title: `${TYPES[at % TYPES.length]}: the invoice totals of every month since March` }),
+      )
+      const { source, layout } = drawDiagram(sceneOf(others, width))
+      const words = wordsIn(source).slice(1)
+      layout.nodes.forEach((node, at) => {
+        const lines = words[at] ?? []
+        const { x, y, width: room, height } = node.label
+        const type = others.find(one => one.id === node.id)?.title.split(':')[0] ?? ''
+        expect(lines.map(one => one.text)).toEqual([type, expect.stringMatching(/^the .*…$/), 'Idle'])
+        // On the wide side: a bold letter is about 0.6 of its size.
+        expect(type.length * 0.6 * 12.5).toBeLessThan(room)
+        for (const line of lines) {
+          expect(line.y - 10).toBeGreaterThanOrEqual(y - 1)
+          expect(line.y + 2).toBeLessThanOrEqual(y + height)
+        }
+        expect(x).toBeGreaterThanOrEqual(0)
+        expect(x + room).toBeLessThanOrEqual(width)
+        for (const other of layout.nodes.slice(at + 1)) {
+          const isApart = (a: typeof node.label, b: typeof node.label) =>
+            a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y
+          const glow = ({ x, y, r }: typeof node) => ({ x: x - r - 7, y: y - r - 7, width: 2 * r + 14, height: 2 * r + 14 })
+          expect(isApart(node.label, other.label)).toBe(true)
+          expect(isApart(node.label, glow(other)) && isApart(glow(node), other.label)).toBe(true)
+        }
+      })
+    }
+  }
 })
 
 // ---------- the whole plugin ----------
@@ -164,13 +249,14 @@ async function opened(
   on: On,
   { crew = '', files = PLAIN, surfaces = ['desktop'], pane, others = [], isLocked = false }: Options = {},
 ) {
-  const user = { pick: '', isLocked }
+  const user = { pick: '', isLocked, isStateLost: false }
   /** How often the pane's group was written. */
   const drawn = { count: 0 }
   on('state.set', { key: 'group' }, (_, e, next) => {
     drawn.count += 1
     return next(e)
   })
+  on('state.get', { key: 'crew' }, (_, e, next) => (user.isStateLost ? ({ deny: 'EBUSY' } as never) : next(e)))
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
     const question = (e.questions as { question: string }[])[0]?.question ?? ''
     return { result: { questions: e.questions, answers: user.pick ? { [question]: user.pick } : {} } } as never
@@ -260,7 +346,7 @@ test('its agents stand around this session, and a kept one stays while it waits'
   expect(await textsOf(ui)).toContain('2 working, 0 waiting, 0 idle')
 
   await finish($, at, one, 'implementer')
-  await at.clock.advance(5 * 60_000)
+  await at.clock.advance(2 * 60_000)
   expect(await nodesOf(ui)).toContain('node:agent-1')
   expect(await textsOf(ui)).toContain('1 working, 0 waiting, 1 idle')
   await ui.unmount()
@@ -351,6 +437,21 @@ test('a sub-session in the mode stands in the middle, with its own master around
   await ui.unmount()
 })
 
+test('of a crowded group, a sub-session that started one shows that one and its own master', async ($, on) => {
+  const others = [
+    status({ id: 'master-conversation', appId: GROUP, role: 'master', startedIn: null, title: 'platform', at: T0 - HOUR }),
+    ...Array.from({ length: 13 }, (_, n) =>
+      status({ id: `sibling-${n}`, appId: `local_app-${n}`, startedIn: GROUP, title: `sibling ${n}`, at: T0 }),
+    ),
+    { ...WEB, at: T0 - HOUR },
+  ]
+  const files = { ...SUB, [`${PROJECT}/conversation-1.jsonl`]: BRIEF + starts(APP) }
+  await opened($, on, { crew: line('keep'), files, others })
+  const ui = await mount($)
+  expect(await nodesOf(ui)).toEqual(['node:conversation-1', 'node:master-conversation', 'node:web'])
+  await ui.unmount()
+})
+
 test('nothing of an agent is written to disk but what the status file held before', async ($, on) => {
   const at = await opened($, on, { crew: line('keep'), files: MASTER })
   const id = await begin($, 'implementer', 'refunds')
@@ -383,6 +484,20 @@ test('the pane opens when the mode is turned on, also outside any group', async 
   await run($, 'agent-mode', 'task')
   await at.clock.advance(1_000)
   expect(await textsOf(ui)).toContain('Master agent: Per task')
+  await ui.unmount()
+})
+
+test('a choice made at the first agent shows, when the first box was closed', async ($, on) => {
+  const at = await opened($, on)
+  await run($, ON)
+  await at.clock.advance(1_000)
+  const ui = await mount($)
+  expect(await textsOf(ui)).toContain('Master agent')
+
+  at.user.pick = 'Keep them'
+  await begin($, 'implementer', 'refunds')
+  await at.clock.advance(1_000)
+  expect(await textsOf(ui)).toContain('Master agent: Keep them')
   await ui.unmount()
 })
 
@@ -447,6 +562,110 @@ test("an agent's circle opens its details, with its handover file in place of su
   await ui.unmount()
 })
 
+test('the details of this session leave out its agents, which have circles', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep'), files: MASTER })
+  at.agents.push({ id: 'other', type: 'Explore', description: 'Look around', name: '', status: 'running', cwd: FOLDER, label: '', startTime: T0 })
+  const ui = await mount($)
+  await begin($, 'implementer', 'refunds')
+  await redrawn(at)
+  await ui.press({ key: 'node:conversation-1' })
+  const texts = await textsOf(ui)
+  expect(texts).toContain('Subagents')
+  expect(texts).toContain('Look around')
+  expect(texts).not.toContain('refunds')
+  // Other sessions read of them as before.
+  await call($, { tool: 'TodoWrite', todos: WORK.plan })
+  await at.clock.advance(2_000)
+  expect(at.last().agents.map(one => one.title).sort()).toEqual(['Look around', 'refunds'])
+  await ui.unmount()
+})
+
+test('files and memory of an agent are followed while its details are open', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') })
+  const ui = await mount($)
+  for (let n = 1; n <= 8; n += 1) await begin($, 'implementer', `part ${n}`, `0${n}`)
+  // The dots of their briefs are over by then.
+  await at.clock.advance(10_000)
+  /** Ten seconds in which every agent edits and its memory fills. */
+  const work = async () => {
+    at.drawn.count = 0
+    for (let n = 0; n < 20; n += 1) {
+      for (const one of at.agents as { id: string; tokenCount?: number; contextWindowSize?: number }[]) {
+        Object.assign(one, { tokenCount: (one.tokenCount ?? 10_000) + 500, contextWindowSize: 200_000 })
+        await call($, { tool: 'Edit', file_path: `${FOLDER}/src/a.ts`, old_string: 'a', new_string: 'b', agentId: one.id })
+      }
+      await at.clock.advance(500)
+    }
+    return at.drawn.count
+  }
+  expect(await work()).toBe(0)
+
+  await ui.press({ key: 'node:agent-1' })
+  await at.clock.advance(500)
+  expect(await textsOf(ui)).toContain('Context 10% full, 20k of 200k tokens')
+  expect(await textsOf(ui)).toContain('edit src/a.ts')
+  expect(await work()).toBe(20)
+  expect(await textsOf(ui)).toContain('Context 15% full, 30k of 200k tokens')
+  await ui.unmount()
+})
+
+test('more work starts with no task list, and gives the old one back when it does not arrive', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') })
+  const ui = await mount($)
+  const agentId = await begin($, 'implementer', 'refunds')
+  await call($, { tool: 'TodoWrite', todos: [{ content: 'Fix it', status: 'completed' }], agentId })
+  await finish($, at, agentId, 'implementer')
+  await redrawn(at)
+  expect(await altOf(ui)).toContain('refunds: Took 0s, 1 of 1 steps done.')
+
+  at.toolResult = { result: { success: false } }
+  await call($, { tool: 'SendMessage', to: agentId, message: briefFor('implementer', '02') })
+  await redrawn(at)
+  expect(await altOf(ui)).toContain('refunds: Took 0s, 1 of 1 steps done.')
+
+  at.toolResult = { result: 'ok' }
+  await call($, { tool: 'SendMessage', to: agentId, message: briefFor('implementer', '02') })
+  await redrawn(at)
+  expect(await altOf(ui)).toEndWith('refunds: Working.')
+  await ui.unmount()
+})
+
+for (const [name, isLost] of [
+  ['its folder is gone', (at: World) => void (at.isFolderLost = true)],
+  ['its agents cannot be read', (at: World) => void (at.user.isStateLost = true)],
+] as const) {
+  test(`the pane and /subs go on when ${name}`, async ($, on) => {
+    const at = await opened($, on, { crew: line('keep'), files: MASTER, others: [WEB] })
+    const ui = await mount($)
+    await begin($, 'implementer', 'refunds')
+    await redrawn(at)
+    isLost(at)
+    at.put(`${LIVE}/${WEB.appId}.json`, JSON.stringify({ ...WEB, state: 'working', at: at.clock.now() }))
+    await redrawn(at)
+    expect(await altOf(ui)).toContain('implementer: refunds: Working. web-app: Working.')
+    expect(await subs($)).toStartWith('1 agent, 1 session: 2 working')
+    await ui.unmount()
+  })
+}
+
+test('its agents are followed still when its folder is gone', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') })
+  const ui = await mount($)
+  const id = await begin($, 'implementer', 'refunds')
+  await redrawn(at)
+  at.isFolderLost = true
+  await finish($, at, id, 'implementer')
+  await redrawn(at)
+  expect(await altOf(ui)).toContain('refunds: Took')
+  await ui.unmount()
+})
+
+test('/subs answers when the folder was gone from the start', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep'), surfaces: ['terminal'] })
+  at.isFolderLost = true
+  expect(await subs($)).toBe('No other session was active in the last 30 minutes.')
+})
+
 test('off gives a session outside any group its list back', async ($, on) => {
   const at = await opened($, on, { crew: line('keep') })
   const ui = await mount($)
@@ -477,8 +696,23 @@ test('off gives a sub-session the diagram of its group back', async ($, on) => {
   expect(texts).toContain('Session group')
   expect(texts).toContain('Click a session to see its details.')
   expect(at.panes).toMatchObject([{ title: 'Session group' }])
+  // Once for the mode, and once for its new title.
+  expect(at.opens).toBe(2)
   await ui.unmount()
 })
+
+for (const [name, files] of [['a sub-session', SUB], ['a master', MASTER]] as const) {
+  test(`off leaves a pane closed that the person closed, in ${name}`, async ($, on) => {
+    const at = await opened($, on, { crew: line('keep'), files })
+    expect(at.opens).toBe(1)
+    at.panes = []
+    await at.clock.advance(1_000)
+    await run($, ON, 'off')
+    await $.turn.start({ text: 'Next', turnId: 't1' })
+    await at.clock.advance(60_000)
+    expect(at.opens).toBe(1)
+  })
+}
 
 test('master session in its place shows what a master shows', async ($, on) => {
   const at = await opened($, on, { crew: line('keep') })
@@ -489,6 +723,14 @@ test('master session in its place shows what a master shows', async ($, on) => {
   const ui = await mount($)
   expect(await textsOf(ui)).toContain('Session group')
   await ui.unmount()
+})
+
+test('a pane that was closed opens again for master session, which is another mode', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') })
+  at.panes = []
+  await run($, 'master-session:master-session')
+  await at.clock.advance(2_000)
+  expect(at.panes).toMatchObject([{ title: 'Sub-sessions' }])
 })
 
 test('after a /clear the diagram stays, before the app knows the new conversation and after', async ($, on) => {
@@ -528,6 +770,31 @@ test('while the list cannot be read the mode is off for the pane and /subs', asy
   await ui.unmount()
 })
 
+test('one failed read leaves the mode as it was', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') })
+  const ui = await mount($)
+  await begin($, 'implementer', 'refunds')
+  at.user.isLocked = true
+  expect(await subs($)).toStartWith('1 agent: 1 working')
+  at.user.isLocked = false
+  await at.clock.advance(1_000)
+  expect(await textsOf(ui)).toContain('Master agent: Keep them')
+  expect(at.panes).toMatchObject([{ title: 'Master agent' }])
+  await ui.unmount()
+})
+
+test('a resume into another conversation ends the mode there at once', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') })
+  const ui = await mount($)
+  at.session.id = 'conversation-9'
+  // The pane may look before the event comes.
+  await at.clock.advance(500)
+  await $.classic.SessionStart({ source: 'resume' })
+  await at.clock.advance(2_000)
+  expect(await drawingOf(ui)).toBe(undefined)
+  await ui.unmount()
+})
+
 test('/subs asks the list again, whatever the pane knew', async ($, on) => {
   const at = await opened($, on, { crew: line('keep'), files: MASTER, others: [WEB], surfaces: ['terminal'] })
   expect(await subs($)).toStartWith('No agents yet')
@@ -540,10 +807,35 @@ test('a shown pane of a session without the mode reads the list no more once it 
   let looked = 0
   at.whenAgentsAsked = async () => void (looked += 1)
   at.fsCalls.length = 0
-  await at.clock.advance(5 * 60_000)
+  await at.clock.advance(60_000)
   expect(at.panes).toMatchObject([{ isShown: true }])
   expect(at.fsCalls.filter(one => one === `read ${CREW}`)).toEqual([])
   expect(looked).toBe(0)
+
+  // Also while the app does not list the new conversation of a /clear.
+  at.session.id = 'conversation-2'
+  await $.classic.SessionStart({ source: 'clear' })
+  await at.clock.advance(60_000)
+  expect(at.panes).toMatchObject([{ isShown: true }])
+  expect(at.fsCalls.filter(one => one === `read ${CREW}`)).toHaveLength(1)
+})
+
+test('after a /clear a session in the mode reads the list every half minute at most', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep') })
+  const ui = await mount($)
+  at.session.id = 'conversation-2'
+  await $.classic.SessionStart({ source: 'clear' })
+  at.fsCalls.length = 0
+  await at.clock.advance(60_000)
+  expect(at.fsCalls.filter(one => one === `read ${CREW}`).length).toBeLessThanOrEqual(3)
+  expect(await textsOf(ui)).toContain('Master agent: Keep them')
+
+  // Once the app lists it, the list alone says it.
+  at.put(`${RECORDS}/${APP}.json`, record(['conversation-1', 'conversation-2'], 'scratch'))
+  at.put(CREW, '')
+  await at.clock.advance(61_000)
+  expect(await textsOf(ui)).not.toContain('Master agent: Keep them')
+  await ui.unmount()
 })
 
 test('an idle crew is not drawn again and again', async ($, on) => {

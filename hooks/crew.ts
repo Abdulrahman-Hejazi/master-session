@@ -9,7 +9,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentReportInput, AgentSpawnInput, EngineInterface, Register } from 'claude-code'
 
-import type { AgentMode, AgentType, LiveMessage, Member } from '../types'
+import type { AgentMode, AgentType, LiveMessage, Member, PlanStep } from '../types'
 import {
   GONE,
   INSIDE_AGENT,
@@ -28,8 +28,9 @@ import {
   takenReason,
 } from './crew-brief'
 import { typeOf } from './crew-guard'
-import { askMode, crewMode } from './crew-mode'
+import { askMode, crewMode, modeNow } from './crew-mode'
 import { norm } from './guard'
+import { swapPlan } from './sessions'
 
 export { briefVerdict, readBrief } from './crew-brief'
 
@@ -43,7 +44,7 @@ export const GONE_MS = 60_000
 const MESSAGES = 10
 
 const crew = atom({ plugin: 'master-session', key: 'crew' } as const, [], {
-  shape: 'crew-1',
+  shape: 'crew-2',
 })
 
 // ---------- members ----------
@@ -160,11 +161,20 @@ export async function letGo($: EngineInterface): Promise<void> {
   await update($, crew, all => all.map(one => (one.state === 'idle' ? { ...one, isGone: true } : one)))
 }
 
-/** After a /clear the new conversation knows no agent: those at work finish, the others are left out. */
-async function forgetWaiting($: EngineInterface) {
-  starts = starts.filter(isWaiting)
-  if ((await members($)).length === 0) return
-  await update($, crew, all => all.filter(one => one.state === 'working').map(one => ({ ...one, isGone: true })))
+/**
+ * After a /clear, or a resume into another conversation, that one knows none of
+ * the agents before: those at work finish, the others are left out.
+ */
+async function forgetEarlier($: EngineInterface, isCleared: boolean) {
+  const id = await $.session.id()
+  const isEarlier = ({ conversation }: Pick<Member, 'conversation'>) => isCleared || conversation !== id
+  starts = starts.filter(one => isWaiting(one) || !isEarlier(one.member))
+  if (!(await members($)).some(isEarlier)) return
+  await update($, crew, all =>
+    all
+      .filter(one => !isEarlier(one) || one.state === 'working')
+      .map(one => (isEarlier(one) ? { ...one, isGone: true } : one)),
+  )
 }
 
 // ---------- handing out work ----------
@@ -230,12 +240,14 @@ async function judgeStart($: EngineInterface, e: AgentSpawnInput, signal: AbortS
   const choice = mode === 'ask' ? await chooseMode($, signal, 'Start this one') : { mode }
   if ('deny' in choice) return choice
   const startedAt = await $.clock.now()
+  const conversation = await $.session.id()
   const brief = await acceptBrief($, type, e.prompt)
   if ('deny' in brief) return brief
   const { report, folder, prompt } = brief
   const start: Start = {
     id: '',
     member: {
+      conversation,
       type,
       task: e.description,
       address: e.name ?? '',
@@ -308,7 +320,11 @@ async function judgeMore($: EngineInterface, to: unknown, text: string, signal: 
         }
       : one,
   )
-  if (before && isFree(before)) return { prompt, report, was: before }
+  if (before && isFree(before)) {
+    // Cleared before the message goes out: the agent's first call may be its new list.
+    const plan = await swapPlan($, was.id, []).catch(() => [])
+    return { prompt, report, was: before, plan }
+  }
   // Meanwhile another message gave it work, or it was let go.
   claimed.delete(keyOf(report))
 
@@ -316,8 +332,9 @@ async function judgeMore($: EngineInterface, to: unknown, text: string, signal: 
 }
 
 /** The message didn't reach the agent: it waits as before, unless it was let go meanwhile, and the handover file is free again. */
-async function takeBack($: EngineInterface, was: Member, report: string) {
+async function takeBack($: EngineInterface, was: Member, report: string, plan: PlanStep[]) {
   claimed.delete(keyOf(report))
+  if (plan.length > 0) await swapPlan($, was.id, plan).catch(() => undefined)
   await change($, was.id, one =>
     one.report === report ? { ...was, isGone: one.isGone || was.isGone } : one,
   ).catch(() => undefined)
@@ -377,20 +394,6 @@ async function markEnd($: EngineInterface, id: string, status: AgentReportInput[
   return isThere ? null : member.report
 }
 
-// ---------- offering the types ----------
-
-/** What the last look at the list said, and in which conversation. */
-let seen: { id: string; isOn: boolean } | undefined
-
-/** Whether the mode is on. While the list can't be read, it is as this session saw it last, or off. */
-async function isOnNow($: EngineInterface): Promise<boolean> {
-  const id = await $.session.id()
-  const mode = await crewMode($).catch(() => undefined)
-  if (mode !== undefined) seen = { id, isOn: mode !== null }
-
-  return seen !== undefined && seen.id === id && seen.isOn
-}
-
 // ---------- the events ----------
 
 export function hookCrew(on: Parameters<Register>[0]): void {
@@ -428,14 +431,14 @@ export function hookCrew(on: Parameters<Register>[0]): void {
     const judged = await judgeMore($, e.to, typeof e.message === 'string' ? e.message : '', next.signal).catch(() => null)
     if (judged === null) return next(e)
     if ('deny' in judged) return judged
-    const { prompt, report, was } = judged
+    const { prompt, report, was, plan } = judged
     const sent = await next({ ...e, message: prompt }).catch(async (error: unknown) => {
-      await takeBack($, was, report)
+      await takeBack($, was, report, plan)
       throw error
     })
     const isDelivered =
       sent.deny === undefined && !sent.isError && (sent.result as { success?: boolean } | null)?.success !== false
-    if (!isDelivered) await takeBack($, was, report)
+    if (!isDelivered) await takeBack($, was, report, plan)
 
     return sent
   })
@@ -458,16 +461,18 @@ export function hookCrew(on: Parameters<Register>[0]): void {
     return { ...answer, text: [answer.text.trim(), missingNote(missing)].filter(Boolean).join('\n\n') }
   })
 
-  on('classic.SessionStart', { source: 'clear' }, async ($, e, next) => {
-    const started = await next(e)
-    await forgetWaiting($).catch(() => undefined)
+  for (const source of ['clear', 'resume', 'fork'] as const) {
+    on('classic.SessionStart', { source }, async ($, e, next) => {
+      const started = await next(e)
+      await forgetEarlier($, source === 'clear').catch(() => undefined)
 
-    return started
-  })
+      return started
+    })
+  }
 
   // Other sessions don't see the types.
   on('agent.offer', async ($, e, next) => {
-    if (typeOf(e.agent) === null || (await isOnNow($).catch(() => false))) return next(e)
+    if (typeOf(e.agent) === null || (await modeNow($, true).catch(() => null)) !== null) return next(e)
 
     return { isOffered: false }
   })

@@ -98,6 +98,8 @@ export type LiveStatus = {
 /** One agent of the master agent mode, from its first brief on. */
 export type Member = {
   id: string
+  /** The conversation that started it. */
+  conversation: string
   type: AgentType
   /** The Agent call's description. */
   task: string

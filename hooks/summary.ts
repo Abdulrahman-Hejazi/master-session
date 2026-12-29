@@ -1,9 +1,8 @@
 // The group as plain text: the reply of /subs (and /sub-sessions), so the group can be
 // checked from any surface, the mobile app included, which draws no panes.
 import type { Group, LiveState, LiveStatus } from '../types'
-import { isAgent } from './crew-view'
 import { shorten } from './diagram'
-import { queuedIn, settle, stateText } from './live'
+import { isAgent, queuedIn, settle, stateText } from './live'
 import { STEP_MARK, agentText, contextText, earlierText, fitPath, queuedLabel } from './look'
 import { foldersOf, progressOf, stepsOf } from './parse'
 

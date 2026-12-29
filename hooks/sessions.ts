@@ -1,9 +1,9 @@
 // Finding the sessions of a master-session group on disk, and what each is
 // doing. No drawing here: the pane's module calls readSessions each refresh.
-import { atom, read } from 'claude-code'
+import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface } from 'claude-code'
 
-import type { AgentWork, LiveStatus, Me, Role, WorkView } from '../types'
+import type { AgentWork, LiveStatus, Me, PlanStep, Role, WorkView } from '../types'
 import {
   STARTS_SESSIONS,
   baseName,
@@ -625,6 +625,16 @@ function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
 
 export async function agentWorkNow($: EngineInterface): Promise<Record<string, AgentWork>> {
   return read($, agentWork)
+}
+
+/** Gives a subagent this task list, and answers the one it had. */
+export async function swapPlan($: EngineInterface, id: string, plan: PlanStep[]): Promise<PlanStep[]> {
+  const before = (await agentWorkNow($))[id]?.plan ?? []
+  if (before.length > 0 || plan.length > 0) {
+    await update($, agentWork, all => ({ ...all, [id]: { files: all[id]?.files ?? [], plan } }))
+  }
+
+  return before
 }
 
 /** This session's own subagents, newest first. */

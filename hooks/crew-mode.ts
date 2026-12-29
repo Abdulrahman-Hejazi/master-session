@@ -5,6 +5,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { AgentMode } from '../types'
 import { MAX_AGE_DAYS, dayOf, isSessionId } from './guard'
+import { ownAppId } from './publish'
 import { configDir, knownSiblings } from './sessions'
 
 /** 'ask': the mode is on, and the user has made no choice yet. */
@@ -72,11 +73,20 @@ async function modeIn($: EngineInterface, id: string, entries: Map<string, Entry
   return (newest !== undefined && entries.get(newest)?.mode) || null
 }
 
-/** Null when the mode is off in this session. */
+/** Null when the mode is off in this session. Rejects when the list can't be read. */
 export async function crewMode($: EngineInterface): Promise<CrewMode | null> {
-  const [id, { entries }] = await Promise.all([$.session.id(), readCrew($)])
-
-  return modeIn($, id, entries)
+  begun += 1
+  const turn = begun
+  const id = await $.session.id()
+  try {
+    const { entries } = await readCrew($)
+    const mode = await modeIn($, id, entries)
+    await remember($, turn, id, mode).catch(() => undefined)
+    return mode
+  } catch (error) {
+    await remember($, turn, id, undefined).catch(() => undefined)
+    throw error
+  }
 }
 
 /** Puts this session on the list with its mode; null takes it off, with all its
@@ -88,6 +98,9 @@ export async function setCrewMode($: EngineInterface, mode: CrewMode | null): Pr
   if (mode) entries.set(id, { day: today, mode })
   else if (![id, ...(await knownSiblings($, id))].map(one => entries.delete(one)).some(Boolean)) return
   await $.fs.write(path, formatCrew(entries))
+  begun += 1
+  landed = begun
+  seen = { id, appId: ownAppId(), mode, until: Infinity }
 }
 
 /** Renews this session's date once a day, so that only sessions nobody uses
@@ -99,6 +112,64 @@ export async function renewCrewMode($: EngineInterface): Promise<void> {
   if (!mode) return
   entries.set(id, { day: today, mode })
   await $.fs.write(path, formatCrew(entries))
+}
+
+// ---------- the mode as it was seen last ----------
+
+/** How long an answer stands that the list did not give. */
+const RETRY_MS = 30_000
+
+/**
+ * The mode as last read or saved, in which conversation and app session, and until when that stands.
+ * `earlier` is set while the answer is one from before a /clear: the conversation that it was read in.
+ */
+type Seen = { id: string; appId: string; mode: CrewMode | null; until: number; earlier?: string }
+
+let seen: Seen | undefined
+/** Counts the reads as they begin: one that is overtaken changes nothing. */
+let begun = 0
+let landed = 0
+
+/** Notes what a read of the list said: undefined when it failed, which leaves what was known of this conversation. */
+async function remember($: EngineInterface, turn: number, id: string, mode: CrewMode | null | undefined) {
+  const before = seen
+  const appId = ownAppId()
+  const retryAt = (await $.clock.now()) + RETRY_MS
+  const isSame = before?.id === id
+  const earlier = isSame ? before.earlier : before?.id
+  // After a /clear the app lists the new conversation a moment late: until then a mode that was on stays on.
+  const isAfterClear = async () =>
+    before?.mode != null &&
+    earlier !== undefined &&
+    appId !== '' &&
+    before.appId === appId &&
+    (mode === undefined || !(await knownSiblings($, id)).includes(earlier))
+  let next: Seen = { id, appId, mode: mode ?? null, until: mode === undefined ? retryAt : Infinity }
+  if (before && mode === undefined && isSame) next = { ...before, until: Math.max(before.until, retryAt) }
+  else if (before && !mode && (await isAfterClear())) next = { ...before, id, until: retryAt, earlier }
+  if (turn < landed) return
+  landed = turn
+  seen = next
+}
+
+/**
+ * This session's mode for those who ask often: the list is read for a
+ * conversation that wasn't asked about yet, and with `isFresh`. While it can't
+ * be read the mode is as it was seen last in this conversation, or off.
+ */
+export async function modeNow($: EngineInterface, isFresh = false): Promise<CrewMode | null> {
+  const id = await $.session.id()
+  const now = await $.clock.now()
+  // An answer from before a /clear is none after a resume, which leaves the app session.
+  const isStill = seen?.earlier === undefined || seen.appId === ownAppId()
+  if (!isFresh && seen?.id === id && now < seen.until && isStill) {
+    // The app can know this session later than the list.
+    seen.appId ||= ownAppId()
+    return seen.mode
+  }
+  await crewMode($).catch(() => undefined)
+
+  return seen?.id === id ? seen.mode : null
 }
 
 // ---------- the user's choice ----------

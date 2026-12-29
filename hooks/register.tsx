@@ -27,8 +27,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { AgentMode, AgentWork, Me, Role } from '../types'
 import { hookCrew, letGo, memberOf, members } from './crew'
 import { MODE_REASON, agentVerdict, masterVerdict, type MasterAt } from './crew-guard'
-import { askMode, crewMode, renewCrewMode, setCrewMode, type CrewMode } from './crew-mode'
-import { MODE_NAMES, modeNow } from './crew-view'
+import { askMode, crewMode, modeNow, renewCrewMode, setCrewMode, type CrewMode } from './crew-mode'
+import { MODE_NAMES } from './crew-view'
 import { addTouch, applyPlan, touchOf } from './parse'
 import {
   REGISTER_CMD,
@@ -209,16 +209,21 @@ function openPane($: EngineInterface, view: View) {
     .catch(() => undefined)
 }
 
-const isToOpen = (view: View) => (view === 'crew' ? !isOpenedForCrew : view !== 'none' && openedFor !== view)
+/** Until endCrewPane has seen to the pane that opened for master agent, none opens for a role. */
+const isToOpen = (view: View) => !isOpenedForCrew && view !== 'none' && openedFor !== view
 
 /** The pane opens by itself for each view but 'none', once each, unless it may not or the view is old. */
 async function openOnce($: EngineInterface, view: View, isOvertaken: () => boolean) {
   if ((await isPaneAllowed($)) && !isOvertaken() && isToOpen(view)) openPane($, view)
 }
 
-/** Once master agent is off: a pane that is open goes on as what it is now, and the next time the mode is on it opens again. */
-async function endCrewPane($: EngineInterface, view: View) {
+/**
+ * Once master agent is off: a pane that is open goes on as what it is now, one
+ * that was closed stays closed, and the next time the mode is on it opens again.
+ */
+async function endCrewPane($: EngineInterface, view: Role) {
   isOpenedForCrew = false
+  openedFor = view
   if (!(await $.ui.panes()).some(pane => pane.id === PANE)) return
   await refresh($).catch(() => undefined)
   // It may have been turned on again meanwhile.
@@ -239,7 +244,7 @@ async function roleChecked($: EngineInterface, checked: Me, check: number) {
     refreshedAt = -Infinity
     await chooseFollowers($)
   }
-  if (isOpenedForCrew && view !== 'crew') await endCrewPane($, view)
+  if (isOpenedForCrew && view !== 'crew') await endCrewPane($, now.role)
   // It opens with its list read.
   if (isToOpen(view) && (await isPaneAllowed($))) await refresh($).catch(() => undefined)
   await openOnce($, view, () => checksBegun() !== check)
@@ -335,16 +340,10 @@ const MODE_CHANGED: Record<AgentMode, string> = {
 
 const CREW_STILL_ON = 'Could not update ~/.claude/master-agents.txt, so master agent is still on.'
 
-/** After each change of the mode: the pane goes by it. */
-async function modeChanged($: EngineInterface) {
-  await modeNow($, true).catch(() => undefined)
-  roleChanged($)
-}
-
 /** After the choice was saved. A waiting agent that can't be marked is still refused more work, by the mode. */
 async function modeChosen($: EngineInterface, mode: AgentMode) {
   if (mode === 'task') await letGo($).catch(() => undefined)
-  await modeChanged($)
+  roleChanged($)
 }
 
 async function chooseMode($: EngineInterface): Promise<AgentMode | null> {
@@ -359,7 +358,7 @@ async function enterCrew($: EngineInterface) {
   if (!(await crewMode($))) await setCrewMode($, 'ask')
   // If this fails the session is on both lists, and master agent holds.
   await setMaster($, false).catch(() => undefined)
-  await modeChanged($)
+  roleChanged($)
 }
 
 /** Turns master agent off. Agents at work go on within their limits; those that wait are let go. */
@@ -367,7 +366,7 @@ async function leaveCrew($: EngineInterface) {
   if (!(await crewMode($))) return
   await setCrewMode($, null)
   await letGo($).catch(() => undefined)
-  await modeChanged($)
+  roleChanged($)
 }
 
 /** What /agent-mode answers, after it has done what it was asked. */

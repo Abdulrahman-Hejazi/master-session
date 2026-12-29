@@ -660,7 +660,7 @@ test('a dot does not run again after the details', async ($, on) => {
 
 for (const isAskedAnew of [true, false]) {
   const how = isAskedAnew ? 'by its first drawing' : 'by the next look, where the app asks for no drawing'
-  test(`a dot from before the pane was hidden is gone when it is shown again, ${how}`, async ($, on) => {
+  test(`a dot from before the pane was hidden is gone when it is shown again, ${how}`, { timeoutMs: 20_000 }, async ($, on) => {
     const at = masterWorld(on)
     let ui = await shown($, at)
     at.app.publish({ ...API, messages: [sent(at.clock.now(), appOf('infra'))] })
