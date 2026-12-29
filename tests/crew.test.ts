@@ -24,7 +24,8 @@ const brief = (report: string, folder = '.') =>
 
 type Fields = Record<string, unknown>
 type Answer = Record<string, any>
-type Hook = ($: EngineInterface, e: Fields, next: (e: Fields) => Promise<Answer>) => Promise<Answer>
+type Next = ((e: Fields) => Promise<Answer>) & { signal: { aborted: boolean } }
+type Hook = ($: EngineInterface, e: Fields, next: Next) => Promise<Answer>
 type Kept = { value: unknown; version: number }
 
 let hosts = 0
@@ -53,7 +54,16 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
     /** What the user picks in the box: '' closes it. */
     pick: '',
     boxes: 0,
+    /** How long a box stays open. */
+    boxMs: 1,
     listings: 0,
+    /** How often the list of sessions was read. */
+    reads: 0,
+    folders: [cwd, `${cwd}/api`],
+    /** Whether the call an event belongs to was abandoned: the engine's `next.signal`. */
+    signal: { aborted: false },
+    /** Runs while a call is under way. */
+    during: async (_call: string) => undefined as void,
     /** Calls that fail while this says so: `exists`, `list` and so on. */
     fails: (_call: string) => false,
     path: (report: string) => `${cwd}/${report}`,
@@ -67,20 +77,26 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
   const engine = () => {
     let seen: Kept | undefined
     return {
-      clock: { now: async () => clock.now() },
+      clock: { now: async () => clock.now(), sleep: (ms: number) => clock.sleep(ms) },
       env: { get: async (name: string) => env[name] },
       session: { id: async () => `conversation-${n}`, cwd: async () => cwd },
       fs: {
         list: async (path: string) => disk.list(path),
         read: async (path: string) => {
+          if (path.endsWith('master-agents.txt')) at.reads += 1
           asked('read')
+          await at.during('read')
           return disk.read(path)
         },
         exists: async (path: string) => {
           asked('exists')
-          return disk.files.has(slashes(path))
+          await at.during('exists')
+          return disk.files.has(slashes(path)) || at.folders.includes(slashes(path))
         },
-        write: async (path: string, text: string) => disk.put(slashes(path), text),
+        write: async (path: string, text: string) => {
+          asked('write')
+          disk.put(slashes(path), text)
+        },
       },
       state: {
         get: async () => (seen ??= state),
@@ -96,13 +112,14 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
         list: async () => {
           at.listings += 1
           asked('list')
+          await at.during('list')
           return at.agents
         },
       },
       ui: {
         ask: async () => {
           at.boxes += 1
-          await clock.sleep(1)
+          await clock.sleep(at.boxMs)
           if (!at.pick) throw new Error('no answer (the dialog was dismissed)')
           return at.pick
         },
@@ -121,7 +138,7 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
     const bottom = async (one: Fields) => (await beneath(one)) as Answer
     if (!found) return bottom(e)
     let last: Promise<Answer> | undefined
-    const next = (one: Fields) => (last = bottom(one))
+    const next = Object.assign((one: Fields) => (last = bottom(one)), { signal: at.signal })
     const answer = await found.hook(engine(), Object.freeze({ ...e }), next).catch(() => last ?? bottom(e))
     // A refusal after `next` has answered fails the hook.
     const isTooLate = last !== undefined && answer.deny !== undefined && (await last).deny === undefined
@@ -157,7 +174,13 @@ async function host(on: On, mode: CrewMode | null = 'keep') {
         },
         async e => {
           passed.push(e)
-          at.agents.push({ id, type: String(e.subagentType), description: String(e.description), name: `name-${id}` })
+          at.agents.push({
+            id,
+            type: String(e.subagentType),
+            description: String(e.description),
+            name: `name-${id}`,
+            startTime: clock.now(),
+          })
           await began()
           return { model: 'claude-opus-5-5', agentId: id }
         },
@@ -401,16 +424,70 @@ test('a box that is dismissed starts nothing, and comes again with the next one'
   }
 })
 
-test('two agents started at once share one box', async (_, on) => {
+test('while the box is open, another agent and a message are refused at once', async (_, on) => {
+  const { at } = await waitingAgent(on)
+  await at.mode('ask')
+  at.pick = 'Keep them'
+  const asking = 'Master agent: the user is being asked how agents work here.'
+  const first = at.spawn({ prompt: brief(`${TOPIC}/02-explorer.md`) }, at.a2)
+  await at.clock.settle()
+
+  // The clock stands still, so these answers waited for nothing.
+  const other = brief(`${TOPIC}/03-explorer.md`)
+  expect(await at.spawn({ prompt: other }, 'a3')).toEqual({
+    answer: { deny: `${asking} Start this one again after the answer.` },
+    passed: [],
+  })
+  expect(await at.send({ message: other })).toEqual({
+    answer: { deny: `${asking} Send this again after the answer.` },
+    passed: [],
+  })
+  await at.clock.advance(1)
+  expect((await first).passed.length).toBe(1)
+  expect(at.boxes).toBe(1)
+  expect((await at.spawn({ prompt: other }, 'a3')).passed.length).toBe(1)
+})
+
+test('two agents started at once bring one box, one start and one refusal', async (_, on) => {
   const at = await host(on, 'ask')
   at.pick = 'Keep them'
-  const started = [at.spawn({}), at.spawn({ prompt: brief(`${TOPIC}/02-explorer.md`) }, at.a2)]
+  const both = [at.spawn({}), at.spawn({ prompt: brief(`${TOPIC}/02-explorer.md`) }, at.a2)]
   await at.clock.advance(1)
-  await Promise.all(started)
 
+  expect((await Promise.all(both)).map(one => one.passed.length)).toEqual([1, 0])
   expect(at.boxes).toBe(1)
-  expect((await at.members()).map(one => one.id).sort()).toEqual([at.a1, at.a2])
+  expect((await at.members()).map(one => one.id)).toEqual([at.a1])
 })
+
+test('a box whose call was abandoned is not waited for', async (_, on) => {
+  const at = await host(on, 'ask')
+  at.boxMs = HOUR
+  const signal = at.signal
+  void at.spawn({}).catch(() => undefined)
+  await at.clock.settle()
+  signal.aborted = true
+  Object.assign(at, { signal: { aborted: false }, boxMs: 1, pick: 'Keep them' })
+  const next = at.spawn({ prompt: brief(`${TOPIC}/02-explorer.md`) }, at.a2)
+  await at.clock.advance(1)
+
+  expect((await next).passed.length).toBe(1)
+  expect(at.boxes).toBe(2)
+})
+
+for (const call of ['write', 'read']) {
+  test(`a choice is no choice when the list fails at its ${call}, and the refusal says why`, async (_, on) => {
+    const at = await host(on, 'ask')
+    at.pick = 'Keep them'
+    const started = at.spawn({})
+    await at.clock.settle()
+    at.fails = one => one === call || (call === 'read' && one === 'exists')
+    await at.clock.advance(1)
+
+    const { answer, passed } = await started
+    expect(answer.deny).toMatch(/^Master agent: .*EBUSY/)
+    expect(passed).toEqual([])
+  })
+}
 
 test('choosing "Per task" in that box lets go of the agents that wait', async (_, on) => {
   const { at } = await waitingAgent(on)
@@ -431,6 +508,17 @@ test('a handover file that is on disk already is refused', async (_, on) => {
   expect(answer.deny).toContain('next number')
   expect(passed).toEqual([])
   at.remove(`${TOPIC}/01-explorer.md`)
+  expect((await at.spawn({})).passed.length).toBe(1)
+})
+
+test('a folder that does not exist is refused by its name', async (_, on) => {
+  const at = await host(on)
+  const prompt = brief(`${TOPIC}/01-explorer.md`, `${at.cwd} (the whole repository)`)
+  const { answer, passed } = await at.spawn({ prompt })
+
+  expect(answer.deny).toMatch(/^Master agent: /)
+  expect(answer.deny).toContain(`${at.cwd} (the whole repository)`)
+  expect(passed).toEqual([])
   expect((await at.spawn({})).passed.length).toBe(1)
 })
 
@@ -540,6 +628,58 @@ test('a member that cannot be written down is known all the same', async (_, on)
   expect(await at.memberOf(at.a1)).toMatchObject({ member: { report: at.path(`${TOPIC}/01-explorer.md`) } })
 })
 
+for (const [name, description, isOld] of [
+  ['with another task', 'invoices', false],
+  ['that ran before the brief was accepted', 'refunds', true],
+] as const) {
+  test(`an agent nobody noted, ${name}, is not taken for one that starts`, async (_, on) => {
+    const at = await host(on)
+    const startTime = at.clock.now() - (isOld ? 1 : 0)
+    const stranger = { id: `x-${at.cwd}`, type: 'master-session:explorer', description, startTime }
+    if (isOld) at.agents.push(stranger)
+    await at.spawn({}, at.a1, async () => {
+      if (!isOld) at.agents.push(stranger)
+      expect(await at.stop(stranger.id)).toEqual({})
+      expect(await at.memberOf(stranger.id)).toEqual({ type: 'explorer' })
+    })
+
+    expect((await at.members()).map(one => one.id)).toEqual([at.a1])
+  })
+}
+
+test('an agent whose events come at once is known to each of them', async (_, on) => {
+  const at = await host(on)
+  await at.spawn({}, at.a1, async () => {
+    // The first one still looks while the next two note the agent and find it noted.
+    at.during = async () => {
+      at.during = async () => undefined
+      await at.memberOf(at.a1)
+      await at.memberOf(at.a1)
+    }
+    expect((await at.memberOf(at.a1))?.member?.id).toBe(at.a1)
+  })
+})
+
+test('an agent taken for the one that starts is put right by the answer', async (_, on) => {
+  const at = await host(on)
+  const wrong = { id: `x-${at.cwd}`, type: 'master-session:explorer', description: 'refunds' }
+  const report = at.path(`${TOPIC}/01-explorer.md`)
+  const e = { tool_use_id: 't', background: false, fork: false, subagentType: wrong.type, description: 'refunds' }
+  const start = (answer: Answer) =>
+    at.raise('agent.spawn', { ...e, prompt: brief(report) }, async () => {
+      at.agents = [wrong]
+      for (const _ of ['noted', 'found']) expect((await at.memberOf(wrong.id))?.member?.report).toBe(report)
+      return answer
+    })
+
+  await start({ deny: 'no' })
+  expect(await at.members()).toEqual([])
+  at.agents = []
+  await start({ model: 'm', agentId: at.a1 })
+  expect(await at.members()).toMatchObject([{ id: at.a1, report }])
+  expect(await at.memberOf(wrong.id)).toEqual({ type: 'explorer' })
+})
+
 test('an agent of another type is nobody, and is looked up once', async (_, on) => {
   const at = await host(on)
   at.agents = [{ id: `other-${at.cwd}`, type: 'Explore', description: 'refunds' }]
@@ -615,6 +755,19 @@ test("another plugin's hold stands, and is no reminder", async (_, on) => {
   expect(await at.raise('classic.SubagentStop', e, () => ({ block: 'Not yet.' }))).toEqual({ block: 'Not yet.' })
   expect((await at.member(at.a1)).reminders).toBe(0)
 })
+
+for (const isCleared of [false, true]) {
+  test(`an agent that ended ${isCleared ? 'and was left out ' : ''}meanwhile is not held`, async (_, on) => {
+    const { at } = await atWork(on)
+    at.during = async () => {
+      at.during = async () => undefined
+      await at.report()
+      if (isCleared) await at.clear()
+    }
+
+    expect(await at.stop()).toEqual({})
+  })
+}
 
 for (const call of ['exists', 'read', 'state']) {
   test(`an agent is not held when ${call} fails`, async (_, on) => {
@@ -698,6 +851,19 @@ test('a message to an agent at work passes as it is', async (_, on) => {
   expect(await at.members()).toEqual(before)
 })
 
+test('an agent at work gets no second brief, but messages about its own', async (_, on) => {
+  const { at, report } = await atWork(on)
+  const own = `Go on.\nHandover file: ${at.path(report).toUpperCase()}`
+
+  expect(await at.send({ message: brief(`${TOPIC}/02-explorer.md`) })).toEqual({
+    answer: { deny: `Master agent: name-${at.a1} is still at work. Send this once it has reported.` },
+    passed: [],
+  })
+  expect((await at.send({ message: own })).passed).toMatchObject([{ message: own }])
+  expect((await at.send({ message: brief(report) })).passed.length).toBe(1)
+  expect((await at.member(at.a1)).report).toBe(at.path(report))
+})
+
 test('a message to an agent that waits needs a new brief', async (_, on) => {
   const { at, report } = await waitingAgent(on)
 
@@ -767,12 +933,16 @@ for (const [name, result] of [
   })
 }
 
-test('of two briefs sent to it at once, an agent that waits gets the first', async (_, on) => {
+test('of two briefs sent to it at once, an agent that waits gets one, and the other is refused', async (_, on) => {
   const { at } = await waitingAgent(on)
   const [first, second] = [2, 3].map(n => brief(`${TOPIC}/0${n}-explorer.md`))
   const sent = await Promise.all([at.send({ message: first }), at.send({ message: second })])
 
-  expect(sent[1]?.passed).toMatchObject([{ message: second }])
+  expect(sent[0]?.passed.length).toBe(1)
+  expect(sent[1]).toEqual({
+    answer: { deny: `Master agent: name-${at.a1} is still at work. Send this once it has reported.` },
+    passed: [],
+  })
   expect((await at.member(at.a1)).report).toBe(at.path(`${TOPIC}/02-explorer.md`))
   expect((await at.spawn({ prompt: second }, at.a2)).passed.length).toBe(1)
 })
@@ -790,17 +960,62 @@ for (const [label, answer] of [['', { deny: NOT_CHOSEN }], ['Per task', { deny: 
   })
 }
 
+test('an agent let go while its brief is judged gets no work', async (_, on) => {
+  const { at } = await waitingAgent(on)
+  at.during = async call => {
+    if (call !== 'exists') return
+    at.during = async () => undefined
+    await at.letGo()
+  }
+  const { answer, passed } = await at.send({ message: brief(`${TOPIC}/02-explorer.md`) })
+
+  expect(answer.deny).toMatch(/^Master agent: this agent is gone/)
+  expect(passed).toEqual([])
+  expect(await at.member(at.a1)).toMatchObject({ state: 'idle', isGone: true })
+})
+
+test('an agent that a /clear let go stays so when its message fails', async (_, on) => {
+  const { at } = await waitingAgent(on)
+  await at.send({ message: brief(`${TOPIC}/02-explorer.md`) }, async () => {
+    await at.clear()
+    return { deny: 'no' }
+  })
+
+  expect(await at.member(at.a1)).toMatchObject({ state: 'idle', isGone: true })
+})
+
 test('an agent that is gone gets no more work, by a message or in another way', async (_, on) => {
   const { at, report } = await atWork(on, 'task')
   at.write(report)
   await at.report()
   const resume = { resume: { agentId: at.a1 }, prompt: 'Go on.', background: true }
 
-  expect(await at.send({ message: brief(`${TOPIC}/02-explorer.md`) })).toEqual({ answer: { deny: GONE }, passed: [] })
-  expect(await at.spawn(resume)).toEqual({ answer: { deny: GONE }, passed: [] })
+  // Turning the mode off doesn't bring it back.
+  for (const mode of ['task', null] as const) {
+    await at.mode(mode)
+    expect(await at.send({ message: brief(`${TOPIC}/02-explorer.md`) })).toEqual({ answer: { deny: GONE }, passed: [] })
+    expect(await at.send({ to: `name-${at.a1}` })).toEqual({ answer: { deny: GONE }, passed: [] })
+    expect(await at.spawn(resume)).toEqual({ answer: { deny: GONE }, passed: [] })
+  }
+})
+
+test('while the mode is off, an agent that was not let go and one nobody noted get messages as they are', async (_, on) => {
+  const { at } = await waitingAgent(on)
   await at.mode(null)
+
+  expect((await at.send({})).passed).toMatchObject([{ message: 'Go on.' }])
+  for (const id of [at.a1, at.a2]) {
+    expect((await at.spawn({ resume: { agentId: id }, prompt: 'Go on.' })).passed).toMatchObject([{ prompt: 'Go on.' }])
+  }
+})
+
+test('a session without members does not read the list for a message', async (_, on) => {
+  const at = await host(on)
+  at.reads = 0
+
   expect((await at.send({})).passed.length).toBe(1)
-  expect((await at.spawn(resume)).passed.length).toBe(1)
+  expect((await at.spawn({ subagentType: 'Explore', resume: { agentId: at.a1 } })).passed.length).toBe(1)
+  expect(at.reads).toBe(0)
 })
 
 test('an agent whose memory is 70% full gets no more work', async (_, on) => {
@@ -896,6 +1111,52 @@ test('after a /clear only agents at work are left, and are gone once they end', 
   expect(await at.member(at.a2)).toMatchObject({ state: 'idle', isGone: true })
 })
 
+test('a late event does not bring back an agent that a /clear left out', async (_, on) => {
+  const { at } = await waitingAgent(on)
+  await at.clear()
+
+  expect(await at.memberOf(at.a1)).toEqual({ type: 'explorer' })
+  expect(await at.stop()).toEqual({})
+  expect((await at.report()).text).toBe('Done.')
+  expect(await at.members()).toEqual([])
+})
+
+test('offers that come together share one look at the list', async (_, on) => {
+  const at = await host(on, 'keep')
+  const all = () => Promise.all(TYPES.map(type => at.offer(`master-session:${type}`)))
+  at.reads = 0
+
+  expect(await all()).toEqual(TYPES.map(() => ({ isOffered: true })))
+  expect(at.reads).toBe(1)
+  await at.mode(null)
+  expect(await all()).toEqual(TYPES.map(() => ({ isOffered: false })))
+})
+
+test('an offer waits a second at most for the look of another one', async (_, on) => {
+  const at = await host(on, 'keep')
+  at.during = () => new Promise(() => undefined)
+  void at.offer('master-session:tester')
+  await at.clock.settle()
+  at.during = async () => undefined
+  const next = at.offer('master-session:docs-writer')
+  await at.clock.advance(1000)
+
+  expect(await next).toEqual({ isOffered: true })
+  expect(await at.offer('master-session:tester')).toEqual({ isOffered: true })
+})
+
+test('when the list cannot be read, the types are offered as they were last', async (_, on) => {
+  const at = await host(on, 'keep')
+  const isUnread = (call: string) => call === 'read' || call === 'exists'
+  for (const isOn of [true, false]) {
+    at.fails = () => false
+    await at.mode(isOn ? 'keep' : null)
+    await at.offer('master-session:tester')
+    at.fails = isUnread
+    expect(await at.offer('master-session:tester')).toEqual({ isOffered: isOn })
+  }
+})
+
 test('the eight types are offered only while the mode is on, and others always', async (_, on) => {
   const at = await host(on, null)
   for (const isOn of [false, true]) {
@@ -905,7 +1166,7 @@ test('the eight types are offered only while the mode is on, and others always',
   }
 })
 
-test('while the list of sessions cannot be read, the mode counts as off', async (_, on) => {
+test('while the list of sessions cannot be read and was not before, the mode counts as off', async (_, on) => {
   const at = await host(on)
   at.fails = call => call === 'read' || call === 'exists'
 

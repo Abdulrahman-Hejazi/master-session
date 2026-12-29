@@ -1,10 +1,34 @@
 // A brief for one of the master agent mode's agents, as pure functions: the two
-// lines that say where it works and which handover file is its own.
-import type { AgentType } from '../types'
+// lines that say where it works and which handover file is its own. And what the
+// mode says when it refuses or reminds.
+import type { AgentType, Member } from '../types'
+import { TYPES } from './crew-guard'
 import { norm } from './guard'
 
+export const OTHER_AGENT = `Master agent: only its own types of agents start here: ${TYPES.map(type => `master-session:${type}`).join(', ')}.`
+export const INSIDE_AGENT = 'Master agent: agents start no agents of their own. The master starts them.'
+export const TEAMMATE = "Master agent: a teammate can't be followed to its handover file. Start this agent without a `name`."
+export const NOT_CHOSEN =
+  "Master agent: the user hasn't chosen how agents work yet, so no agent starts. The box comes again with the next one."
+export const GONE = 'Master agent: this agent is gone. Start a new one and name the files it should read.'
+
+export const askingReason = (again: 'Start this one' | 'Send this') =>
+  `Master agent: the user is being asked how agents work here. ${again} again after the answer.`
+export const failedReason = (error: unknown) =>
+  `Master agent: how agents work here couldn't be read or saved (${error instanceof Error ? error.message : String(error)}), so no agent starts. Tell the user.`
+export const atWorkReason = ({ address, id }: Member) =>
+  `Master agent: ${address || id} is still at work. Send this once it has reported.`
+export const fullReason = (percent: number) =>
+  `Master agent: this agent's memory is ${percent}% full, so it gets no more work. Start a new one and name the files it should read.`
+export const reminder = (report: string) =>
+  `Write your handover file first: ${report}. It needs these parts: Asked, Done or found, Proof, Open questions, Next.`
+export const missingNote = (report: string) => `No handover file: ${report} is missing. Tell the user what is missing.`
 export const takenReason = (report: string) =>
   `Master agent: the handover file ${report} is there already or belongs to another agent. Take the next number.`
+export const noFolderReason = (folder: string) =>
+  `Master agent: the folder ${folder} doesn't exist. Write only its path after \`Folder:\` and send the brief again.`
+
+// ---------- briefs ----------
 
 type Label = 'Folder' | 'Handover file'
 
@@ -47,6 +71,10 @@ function absolute(raw: string, cwd: string, home?: string): string {
   // A shared drive starts with two slashes, a path with a drive letter with none.
   return `${/^\/{0,2}/.exec(path)?.[0] ?? ''}${parts.join('/')}`
 }
+
+/** Whether a message names a handover file other than this one. */
+export const namesOther = (text: string, report: string, cwd: string, home?: string) =>
+  pathsUnder('Handover file', text).some(path => norm(absolute(path, cwd, home), cwd) !== norm(report, cwd))
 
 /** The brief with another path under a label. */
 const withPath = (prompt: string, label: Label, from: string, to: string) =>

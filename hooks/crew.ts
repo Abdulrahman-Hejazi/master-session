@@ -2,13 +2,32 @@
 // handover file it ends with. What they may do meanwhile is in crew-guard.ts.
 //
 // Who is at work is kept in the state, which outlives a reload of the plugin.
-// Every hook passes its event on when something in it fails.
+// Every hook passes its event on when something in it fails, but for a choice
+// the user made that can't be saved: that refuses the start. Waiting on
+// another hook's promise is a hook's own time, and past its budget the engine
+// goes on without it: so none waits for the box, and an offer waits a second.
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, AgentReportInput, AgentSpawnInput, EngineInterface, Register } from 'claude-code'
 
 import type { AgentMode, AgentType, LiveMessage, Member } from '../types'
-import { briefVerdict, takenReason } from './crew-brief'
-import { TYPES, typeOf } from './crew-guard'
+import {
+  GONE,
+  INSIDE_AGENT,
+  NOT_CHOSEN,
+  OTHER_AGENT,
+  TEAMMATE,
+  askingReason,
+  atWorkReason,
+  briefVerdict,
+  failedReason,
+  fullReason,
+  missingNote,
+  namesOther,
+  noFolderReason,
+  reminder,
+  takenReason,
+} from './crew-brief'
+import { typeOf } from './crew-guard'
 import { askMode, crewMode } from './crew-mode'
 import { norm } from './guard'
 
@@ -22,31 +41,22 @@ export const FULL_PERCENT = 70
 export const GONE_MS = 60_000
 /** Messages kept for each member. */
 const MESSAGES = 10
+/** How long an offer waits for a look at the list that another one began. */
+const LOOK_MS = 1000
 
 const crew = atom({ plugin: 'master-session', key: 'crew' } as const, [], {
   shape: 'crew-1',
 })
 
-// ---------- what a refusal says ----------
-
-const OTHER_AGENT = `Master agent: only its own types of agents start here: ${TYPES.map(type => `master-session:${type}`).join(', ')}.`
-const INSIDE_AGENT = 'Master agent: agents start no agents of their own. The master starts them.'
-const TEAMMATE = "Master agent: a teammate can't be followed to its handover file. Start this agent without a `name`."
-const NOT_CHOSEN =
-  "Master agent: the user hasn't chosen how agents work yet, so no agent starts. The box comes again with the next one."
-const GONE = 'Master agent: this agent is gone. Start a new one and name the files it should read.'
-
-const fullReason = (percent: number) =>
-  `Master agent: this agent's memory is ${percent}% full, so it gets no more work. Start a new one and name the files it should read.`
-const reminder = (report: string) =>
-  `Write your handover file first: ${report}. It needs these parts: Asked, Done or found, Proof, Open questions, Next.`
-const missingNote = (report: string) => `No handover file: ${report} is missing. Tell the user what is missing.`
-
 // ---------- members ----------
 
-/** An accepted brief whose agent is starting: its first events come before its start has answered. `id` is '' until known. */
+/**
+ * An accepted brief whose agent is starting: its first events come before its
+ * start has answered. `id` is '' until known, and a guess until that answer.
+ */
 type Start = { id: string; member: Omit<Member, 'id' | 'messages'> }
 
+/** Those whose agent isn't known to be in the state yet. */
 let starts: Start[] = []
 const isWaiting = (start: Start) => start.id === ''
 /** Handover files given to a brief in this session. */
@@ -59,8 +69,16 @@ export async function members($: EngineInterface): Promise<Member[]> {
   return read($, crew)
 }
 
-async function change($: EngineInterface, id: string, to: (member: Member) => Member) {
-  await update($, crew, all => all.map(one => (one.id === id ? to(one) : one)))
+/** Changes a member, and answers what it was before: undefined when it is no member any more. */
+async function change($: EngineInterface, id: string, to: (member: Member) => Member): Promise<Member | undefined> {
+  const before: { member?: Member } = {}
+  // This runs again when another event wrote meanwhile: the last run counts.
+  await update($, crew, all => {
+    before.member = all.find(one => one.id === id)
+    return all.map(one => (one.id === id ? to(one) : one))
+  })
+
+  return before.member
 }
 
 async function infoOf($: EngineInterface, id: string): Promise<AgentInfo | undefined> {
@@ -76,24 +94,37 @@ const message = (id: string, direction: LiveMessage['direction'], at: number): L
 
 /** Makes the agent of an accepted brief a member, once. If that can't be written, it is still found among `starts`. */
 async function noteStart($: EngineInterface, start: Start, id: string, info: AgentInfo | undefined): Promise<Member> {
+  const guessed = start.id
+  if (guessed !== id && !starts.includes(start)) starts.push(start)
   start.id = id
+  strangers.delete(id)
   const member: Member = {
     ...start.member,
     id,
     address: info?.name ?? start.member.address,
     messages: [message(id, 'sent', start.member.startedAt)],
   }
-  await update($, crew, all => (all.some(one => one.id === id) ? all : [...all, member])).catch(() => undefined)
+  await update($, crew, all => {
+    // Meanwhile its start answered with another id, or it is in the state and may have been left out by a /clear.
+    if (start.id !== id || !starts.includes(start)) return all
+    const others = guessed === id ? all : all.filter(one => one.id !== guessed)
+    return others.some(one => one.id === id) ? others : [...others, member]
+  }).catch(() => undefined)
 
   return member
 }
 
-/** The one brief of this type that waits for its agent; of several, the one with the agent's description. */
-function startOf(type: AgentType, description: string): Start | undefined {
-  const waiting = starts.filter(one => isWaiting(one) && one.member.type === type)
-  const named = waiting.length > 1 ? waiting.filter(one => one.member.task === description) : waiting
+/** The one brief that waits for an agent of this type with this task, if the agent isn't older than the brief. */
+function startOf(type: AgentType, { description, startTime }: AgentInfo): Start | undefined {
+  const [start, ...others] = starts.filter(
+    one =>
+      isWaiting(one) &&
+      one.member.type === type &&
+      one.member.task === description &&
+      !(startTime < one.member.startedAt),
+  )
 
-  return named.length === 1 ? named[0] : undefined
+  return others.length === 0 ? start : undefined
 }
 
 /**
@@ -104,14 +135,19 @@ export async function memberOf(
   $: EngineInterface,
   agentId: string,
 ): Promise<{ type: AgentType; member?: Member } | null> {
+  // Another event of this agent may note its start, and a third one drop it, while this one looks.
+  const known = starts
   const noted = (await members($)).find(one => one.id === agentId)
-  if (noted) return { type: noted.type, member: noted }
+  if (noted) {
+    starts = starts.filter(one => one.id !== agentId)
+    return { type: noted.type, member: noted }
+  }
   let type = strangers.get(agentId)
   if (type === undefined) {
     const info = await infoOf($, agentId)
     if (!info) return null
     type = typeOf(info.type)
-    const start = starts.find(one => one.id === agentId) ?? (type && startOf(type, info.description))
+    const start = [...known, ...starts].find(one => one.id === agentId) ?? (type && startOf(type, info))
     if (start) return { type: start.member.type, member: await noteStart($, start, agentId, info) }
     // While a brief of its type waits, this may still turn out to be its agent.
     if (!starts.some(one => isWaiting(one) && one.member.type === type)) strangers.set(agentId, type)
@@ -128,60 +164,69 @@ export async function letGo($: EngineInterface): Promise<void> {
 
 /** After a /clear the new conversation knows no agent: those at work finish, the others are left out. */
 async function forgetWaiting($: EngineInterface) {
+  starts = starts.filter(isWaiting)
   if ((await members($)).length === 0) return
   await update($, crew, all => all.filter(one => one.state === 'working').map(one => ({ ...one, isGone: true })))
 }
 
 // ---------- handing out work ----------
 
-let asking: Promise<AgentMode | null> | undefined
+/** The signal of the call whose box is open. One that was abandoned blocks nobody. */
+let asking: AbortSignal | undefined
 
-/** The box that asks how agents work. Agents started at the same time wait for the same one. */
-function chooseMode($: EngineInterface): Promise<AgentMode | null> {
-  asking ??= askMode($)
-    .then(async mode => {
-      if (mode === 'task') await letGo($)
-      return mode
-    })
-    .finally(() => {
-      asking = undefined
-    })
+/** Has the user choose how agents work. While a box is open, every other call is refused at once. */
+async function chooseMode(
+  $: EngineInterface,
+  signal: AbortSignal,
+  again: Parameters<typeof askingReason>[0],
+): Promise<{ mode: AgentMode } | { deny: string }> {
+  if (asking && !asking.aborted) return { deny: askingReason(again) }
+  asking = signal
+  try {
+    const mode = await askMode($)
+    if (mode === 'task') await letGo($).catch(() => undefined)
+    return mode ? { mode } : { deny: NOT_CHOSEN }
+  } catch (error) {
+    return { deny: failedReason(error) }
+  } finally {
+    if (asking === signal) asking = undefined
+  }
+}
 
-  return asking
+async function homeOf($: EngineInterface): Promise<string | undefined> {
+  return (await $.env.get('USERPROFILE')) || (await $.env.get('HOME')) || undefined
 }
 
 const keyOf = (report: string) => norm(report, '')
 
 /** Judges a brief and, when it is accepted, takes its handover file. */
 async function acceptBrief($: EngineInterface, type: AgentType, prompt: string) {
-  const [cwd, profile, home, all] = await Promise.all([
-    $.session.cwd(),
-    $.env.get('USERPROFILE'),
-    $.env.get('HOME'),
-    members($),
-  ])
+  const [cwd, home, all] = await Promise.all([$.session.cwd(), homeOf($), members($)])
   // Nothing waits between the look at `claimed` and the claim: another brief may be judged right now.
-  const verdict = briefVerdict(type, prompt, cwd, profile || home || undefined, [
-    ...all.map(one => one.report),
-    ...claimed,
-  ])
+  const verdict = briefVerdict(type, prompt, cwd, home, [...all.map(one => one.report), ...claimed])
   if ('deny' in verdict) return verdict
   claimed.add(keyOf(verdict.report))
-  if (!(await $.fs.exists(verdict.report).catch(() => false))) return verdict
+  // What can't be looked up is no reason to refuse.
+  const [isTaken, isFolder] = await Promise.all([
+    $.fs.exists(verdict.report).catch(() => false),
+    $.fs.exists(verdict.folder).catch(() => true),
+  ])
+  if (!isTaken && isFolder) return verdict
   claimed.delete(keyOf(verdict.report))
 
-  return { deny: takenReason(verdict.report) }
+  return { deny: isTaken ? takenReason(verdict.report) : noFolderReason(verdict.folder) }
 }
 
 /** What to do with a new agent; null while the mode is off. */
-async function judgeStart($: EngineInterface, e: AgentSpawnInput) {
+async function judgeStart($: EngineInterface, e: AgentSpawnInput, signal: AbortSignal) {
   const mode = await crewMode($)
   if (!mode) return null
   const type = typeOf(e.subagentType)
   if (e.parentAgentId !== undefined) return { deny: INSIDE_AGENT }
   if (!type || e.workflow) return { deny: OTHER_AGENT }
   if (e.isTeammate) return { deny: TEAMMATE }
-  if (mode === 'ask' && !(await chooseMode($))) return { deny: NOT_CHOSEN }
+  const choice = mode === 'ask' ? await chooseMode($, signal, 'Start this one') : { mode }
+  if ('deny' in choice) return choice
   const startedAt = await $.clock.now()
   const brief = await acceptBrief($, type, e.prompt)
   if ('deny' in brief) return brief
@@ -208,65 +253,75 @@ async function judgeStart($: EngineInterface, e: AgentSpawnInput) {
   return { prompt, start }
 }
 
-/** The agent didn't start: its handover file is free again. */
-function dropStart(start: Start) {
-  if (!isWaiting(start)) return
+/** The agent didn't start: its handover file is free again, and an agent taken for it is no member. */
+async function dropStart($: EngineInterface, start: Start) {
   starts = starts.filter(one => one !== start)
   claimed.delete(keyOf(start.member.report))
+  if (isWaiting(start)) return
+  await update($, crew, all => all.filter(one => one.id !== start.id)).catch(() => undefined)
 }
 
 /** An agent that wakes in another way than by a judged message, such as one written to just before it ended. */
 async function judgeResume($: EngineInterface, id: string, subagentType: string) {
-  if (!(await crewMode($))) return null
   const member = (await members($)).find(one => one.id === id)
-  // One of our types that isn't noted was let go by a /clear.
-  const isGone = member ? member.isGone : typeOf(subagentType) !== null
+  // Gone stays gone, also once the mode is off.
+  if (member?.isGone) return { isGone: true, isWaking: false }
+  if ((!member && typeOf(subagentType) === null) || !(await crewMode($))) return null
 
-  return { isGone, isWaking: member !== undefined && member.state !== 'working' }
+  // One of our types that isn't noted was let go by a /clear.
+  return { isGone: !member, isWaking: member !== undefined && member.state !== 'working' }
 }
 
 /** What to do with a message of the master; null for one that isn't more work for an agent of ours. */
-async function judgeMore($: EngineInterface, to: unknown, text: unknown) {
-  const mode = await crewMode($)
-  if (!mode) return null
+async function judgeMore($: EngineInterface, to: unknown, text: string, signal: AbortSignal) {
   const all = await members($)
   const was = all.find(one => one.id === to) ?? all.filter(one => one.address !== '' && one.address === to).pop()
-  if (!was || was.state === 'working') return null
-  if (was.isGone) return { deny: GONE }
+  if (!was) return null
+  // Gone stays gone, also once the mode is off.
+  if (was.isGone && was.state !== 'working') return { deny: GONE }
+  const mode = await crewMode($)
+  if (!mode) return null
+  if (was.state === 'working') {
+    const isOther = namesOther(text, was.report, await $.session.cwd(), await homeOf($))
+    return isOther ? { deny: atWorkReason(was) } : null
+  }
   if (was.context && was.context.percent >= FULL_PERCENT) return { deny: fullReason(was.context.percent) }
-  const chosen = mode === 'ask' ? await chooseMode($) : mode
-  if (chosen !== 'keep') return { deny: chosen ? GONE : NOT_CHOSEN }
+  const choice = mode === 'ask' ? await chooseMode($, signal, 'Send this') : { mode }
+  if ('deny' in choice) return choice
+  if (choice.mode !== 'keep') return { deny: GONE }
   const now = await $.clock.now()
-  const brief = await acceptBrief($, was.type, typeof text === 'string' ? text : '')
+  const brief = await acceptBrief($, was.type, text)
   if ('deny' in brief) return brief
   const { report, folder, prompt } = brief
-  let isAtWork = false
-  await change($, was.id, one => {
-    isAtWork = one.state === 'working'
-    if (isAtWork) return one
-    return {
-      ...one,
-      report,
-      folder,
-      state: 'working',
-      isMissing: false,
-      reminders: 0,
-      startedAt: now,
-      endedAt: null,
-      messages: [...one.messages, message(one.id, 'sent', now)].slice(-MESSAGES),
-    }
-  })
-  if (!isAtWork) return { prompt, report, was }
-  // Another message gave it work meanwhile.
+  const isFree = (one: Member) => one.state !== 'working' && !one.isGone
+  const before = await change($, was.id, one =>
+    isFree(one)
+      ? {
+          ...one,
+          report,
+          folder,
+          state: 'working',
+          isMissing: false,
+          reminders: 0,
+          startedAt: now,
+          endedAt: null,
+          messages: [...one.messages, message(one.id, 'sent', now)].slice(-MESSAGES),
+        }
+      : one,
+  )
+  if (before && isFree(before)) return { prompt, report, was: before }
+  // Meanwhile another message gave it work, or it was let go.
   claimed.delete(keyOf(report))
 
-  return null
+  return { deny: before?.state === 'working' ? atWorkReason(before) : GONE }
 }
 
-/** The message didn't reach the agent: it waits as before, and the handover file is free again. */
+/** The message didn't reach the agent: it waits as before, unless it was let go meanwhile, and the handover file is free again. */
 async function takeBack($: EngineInterface, was: Member, report: string) {
   claimed.delete(keyOf(report))
-  await change($, was.id, one => (one.report === report ? was : one)).catch(() => undefined)
+  await change($, was.id, one =>
+    one.report === report ? { ...was, isGone: one.isGone || was.isGone } : one,
+  ).catch(() => undefined)
 }
 
 // ---------- the end of a piece of work ----------
@@ -281,10 +336,13 @@ async function owedReport($: EngineInterface, id: string): Promise<string | null
   const member = (await memberOf($, id))?.member
   if (!member || member.state !== 'working' || (await isWritten($, member.report))) return null
   // Reminders are counted, not stops: a stop can come once more after the last one.
-  const isHeld = member.reminders < REMINDERS
-  await change($, id, one => (isHeld ? { ...one, reminders: one.reminders + 1 } : { ...one, isMissing: true }))
+  const isHeld = (one: Member) => one.state === 'working' && one.reminders < REMINDERS
+  const before = await change($, id, one =>
+    isHeld(one) ? { ...one, reminders: one.reminders + 1 } : { ...one, isMissing: one.state === 'working' || one.isMissing },
+  )
 
-  return isHeld ? member.report : null
+  // One that couldn't be counted would come again and again.
+  return before && isHeld(before) ? before.report : null
 }
 
 /** How full an agent's memory is, rounded down, so that 70% means no less. */
@@ -320,6 +378,42 @@ async function markEnd($: EngineInterface, id: string, status: AgentReportInput[
   return isThere ? null : member.report
 }
 
+// ---------- offering the types ----------
+
+/** What the last look at the list said, and in which conversation. */
+let seen: { id: string; isOn: boolean } | undefined
+/** The look that offers coming together share. */
+let looking: Promise<boolean> | undefined
+
+/** Whether the mode is on. While the list can't be read, it is as this session saw it last, or off. */
+async function look($: EngineInterface): Promise<boolean> {
+  const id = await $.session.id()
+  const mode = await crewMode($).catch(() => undefined)
+  if (mode !== undefined) seen = { id, isOn: mode !== null }
+
+  return seen !== undefined && seen.id === id && seen.isOn
+}
+
+/** As look(), but with one look for the offers of a turn. Nobody waits longer than LOOK_MS for another one's. */
+async function isOnNow($: EngineInterface): Promise<boolean> {
+  const shared = looking
+  if (shared) {
+    const tooLong = $.clock.sleep(LOOK_MS).then(() => {
+      if (looking !== shared) return false
+      looking = undefined
+      return look($)
+    })
+    return Promise.race([shared, tooLong])
+  }
+  const own = look($)
+  looking = own
+  try {
+    return await own
+  } finally {
+    if (looking === own) looking = undefined
+  }
+}
+
 // ---------- the events ----------
 
 export function hookCrew(on: Parameters<Register>[0]): void {
@@ -336,16 +430,16 @@ export function hookCrew(on: Parameters<Register>[0]): void {
       }
       return woken
     }
-    const judged = await judgeStart($, e).catch(() => null)
+    const judged = await judgeStart($, e, next.signal).catch(() => null)
     if (judged === null) return next(e)
     if ('deny' in judged) return judged
     const { prompt, start } = judged
-    const answer = await next({ ...e, prompt, background: true }).catch((error: unknown) => {
-      dropStart(start)
+    const answer = await next({ ...e, prompt, background: true }).catch(async (error: unknown) => {
+      await dropStart($, start)
       throw error
     })
     const id = answer.agentId
-    if (id === undefined) dropStart(start)
+    if (id === undefined) await dropStart($, start)
     else await noteStart($, start, id, await infoOf($, id))
 
     return answer
@@ -354,7 +448,7 @@ export function hookCrew(on: Parameters<Register>[0]): void {
   // Only the master's own messages: an agent sends none.
   on('tool.call', { tool: 'SendMessage' }, async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
-    const judged = await judgeMore($, e.to, e.message).catch(() => null)
+    const judged = await judgeMore($, e.to, typeof e.message === 'string' ? e.message : '', next.signal).catch(() => null)
     if (judged === null) return next(e)
     if ('deny' in judged) return judged
     const { prompt, report, was } = judged
@@ -394,9 +488,9 @@ export function hookCrew(on: Parameters<Register>[0]): void {
     return started
   })
 
-  // Other sessions don't see the types. A list that can't be read counts as off.
+  // Other sessions don't see the types.
   on('agent.offer', async ($, e, next) => {
-    if (typeOf(e.agent) === null || (await crewMode($).catch(() => null))) return next(e)
+    if (typeOf(e.agent) === null || (await isOnNow($).catch(() => false))) return next(e)
 
     return { isOffered: false }
   })
