@@ -195,6 +195,7 @@ let begun = 0
 let onChecked: (me: Me, check: number) => void = () => undefined
 
 export const checksBegun = () => begun
+export const ownAppId = () => me.appId
 
 /**
  * Finds this session's role. A first prompt, and the app's record of a new
@@ -339,6 +340,14 @@ async function statusNow($: EngineInterface, now: number): Promise<LiveStatus> {
     tookMs: talk.tookMs,
     at: now,
   }
+}
+
+/** What this session would write, in a group or not. */
+export async function ownStatus($: EngineInterface, now: number): Promise<LiveStatus> {
+  const [id, status] = await Promise.all([$.session.id(), statusNow($, now)])
+
+  // Right after a /clear no event has told of the new conversation yet.
+  return { ...status, id }
 }
 
 /** Writes, and on failure asks again later: no event may come to do it, as in a session that waits for the person. */

@@ -10,8 +10,10 @@
 // In a master session and in each of its sub-sessions, the CLI's left out, it keeps a pane open
 // that shows the group's sessions (and this session's own subagents): what
 // each is doing, the folders and files it touches now, and how far through
-// its task list it is. In a sub-session it also asks the model to keep its
-// task list current, since that list is what the master's pane measures.
+// its task list it is. In master agent the pane shows this session's agents
+// around it in the same way (crew-view.ts). In a sub-session it also asks the
+// model to keep its task list current, since that list is what the master's
+// pane measures.
 //
 // Roles come from the transcripts on disk:
 //   sub-session  its first prompt is the app's brief, naming the group's
@@ -26,6 +28,7 @@ import type { AgentMode, AgentWork, Me, Role } from '../types'
 import { hookCrew, letGo, memberOf, members } from './crew'
 import { MODE_REASON, agentVerdict, masterVerdict, type MasterAt } from './crew-guard'
 import { askMode, crewMode, renewCrewMode, setCrewMode, type CrewMode } from './crew-mode'
+import { MODE_NAMES, modeNow } from './crew-view'
 import { addTouch, applyPlan, touchOf } from './parse'
 import {
   REGISTER_CMD,
@@ -65,12 +68,21 @@ const me = atom({ plugin: 'master-session', key: 'me' } as const, { role: 'none'
   shape: 'me-1',
 })
 
+/** What the pane shows: a session in master agent has a view of its own, whatever its role. */
+type View = Role | 'crew'
+const viewOf = ({ role, isCrew }: Me): View => (isCrew ? 'crew' : role)
+
 let openedFor: Role = 'none'
+let isOpenedForCrew = false
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
-const titleFor = (role: Role) =>
-  role === 'master' ? 'Sub-sessions' : role === 'sub' ? 'Session group' : 'Sessions'
+const TITLES: Record<View, string> = {
+  crew: 'Master agent',
+  master: 'Sub-sessions',
+  sub: 'Session group',
+  none: 'Sessions',
+}
 
 // ---------- the pane's list, and who this session is ----------
 
@@ -81,7 +93,12 @@ let lastMe: Me | undefined
 
 const whoIsThis = async ($: EngineInterface): Promise<Me> => lastMe ?? (await read($, me))
 
-/** Writes who this session is, and answers whether its role changed. */
+/** Who this session is, with whether it is in master agent. */
+async function withMode($: EngineInterface, now: Me, isFresh = false): Promise<Me> {
+  return (await modeNow($, isFresh)) === null ? now : { ...now, isCrew: true }
+}
+
+/** Writes who this session is, and answers whether its view changed. */
 async function writeMe($: EngineInterface, now: Me): Promise<boolean> {
   const decided = lastMe
   lastMe = now
@@ -89,7 +106,7 @@ async function writeMe($: EngineInterface, now: Me): Promise<boolean> {
   // What was decided meanwhile stands, whichever write lands last.
   if (before.some(was => !same(was, now))) await update($, me, () => lastMe ?? now)
 
-  return before.some(was => was.role !== now.role)
+  return before.some(was => viewOf(was) !== viewOf(now))
 }
 
 /** Whether the pane may be open here: it is turned on, and this is not the CLI. */
@@ -111,18 +128,19 @@ async function readList($: EngineInterface) {
   // A role check that began meanwhile knows better, however far this is.
   const isOvertaken = () => checksBegun() !== checksBefore
   const found = await readSessions($, now)
+  const foundMe = await withMode($, found.me, true)
   const was = await whoIsThis($)
   // Right after a /clear the disk does not know this conversation yet, so it
   // names no group: only the role check takes a session out of one.
   if (!isOvertaken() && (found.me.role !== 'none' || was.role === 'none')) {
     if (!same(await read($, sessions), found.views)) await update($, sessions, () => found.views)
-    if (!isOvertaken()) await writeMe($, found.me)
+    if (!isOvertaken()) await writeMe($, foundMe)
   }
   const nextAgents = await readAgents($, now)
   if (!same(await read($, agents), nextAgents)) await update($, agents, () => nextAgents)
   // Read again at the next look.
   if (isOvertaken()) refreshedAt = -Infinity
-  else await openOnce($, found.me.role, isOvertaken)
+  else await openOnce($, viewOf(foundMe), isOvertaken)
 }
 
 let list: { stop: () => void } | undefined
@@ -182,39 +200,57 @@ function followPane($: EngineInterface) {
   followList($)
 }
 
-function openPane($: EngineInterface, role: Role) {
-  openedFor = role
+function openPane($: EngineInterface, view: View) {
+  if (view === 'crew') isOpenedForCrew = true
+  else openedFor = view
   $.ui
-    .open({ id: PANE, title: titleFor(role) })
+    .open({ id: PANE, title: TITLES[view] })
     .then(() => followPane($))
     .catch(() => undefined)
 }
 
-const isToOpen = (role: Role) => role !== 'none' && openedFor !== role
+const isToOpen = (view: View) => (view === 'crew' ? !isOpenedForCrew : view !== 'none' && openedFor !== view)
 
-/** The pane opens by itself in a master and in a sub-session, once each, unless it may not or the role is old. */
-async function openOnce($: EngineInterface, role: Role, isOvertaken: () => boolean) {
-  if ((await isPaneAllowed($)) && !isOvertaken() && isToOpen(role)) openPane($, role)
+/** The pane opens by itself for each view but 'none', once each, unless it may not or the view is old. */
+async function openOnce($: EngineInterface, view: View, isOvertaken: () => boolean) {
+  if ((await isPaneAllowed($)) && !isOvertaken() && isToOpen(view)) openPane($, view)
 }
 
+/** Once master agent is off: a pane that is open goes on as what it is now, and the next time the mode is on it opens again. */
+async function endCrewPane($: EngineInterface, view: View) {
+  isOpenedForCrew = false
+  if (!(await $.ui.panes()).some(pane => pane.id === PANE)) return
+  await refresh($).catch(() => undefined)
+  // It may have been turned on again meanwhile.
+  if (viewOf(await whoIsThis($)) === view) openPane($, view)
+}
+
+/** The newest role check that was heard. */
+let heard = 0
+
 /** After each check of this session's role: the pane, and the note to the model, go by it. */
-async function roleChecked($: EngineInterface, now: Me, check: number) {
+async function roleChecked($: EngineInterface, checked: Me, check: number) {
+  const now = await withMode($, checked)
+  if (check < heard) return
+  heard = check
+  const view = viewOf(now)
   if (await writeMe($, now)) {
     // A pane that is shown reads its list again at its next look.
     refreshedAt = -Infinity
     await chooseFollowers($)
   }
+  if (isOpenedForCrew && view !== 'crew') await endCrewPane($, view)
   // It opens with its list read.
-  if (isToOpen(now.role) && (await isPaneAllowed($))) await refresh($).catch(() => undefined)
-  await openOnce($, now.role, () => checksBegun() !== check)
+  if (isToOpen(view) && (await isPaneAllowed($))) await refresh($).catch(() => undefined)
+  await openOnce($, view, () => checksBegun() !== check)
 }
 
 /** The person asks for the pane: it opens with its list read, unless it was turned off meanwhile. */
 async function showPane($: EngineInterface) {
   if (await isInCli($)) return
   await refresh($).catch(() => undefined)
-  const { role } = await whoIsThis($)
-  if (await isPaneAllowed($)) openPane($, role)
+  const view = viewOf(await whoIsThis($))
+  if (await isPaneAllowed($)) openPane($, view)
 }
 
 // ---------- the guard: registry and folders ----------
@@ -292,7 +328,6 @@ async function guardFolders($: EngineInterface): Promise<Folders> {
 
 // ---------- master agent: the mode ----------
 
-const MODE_NAMES: Record<AgentMode, string> = { keep: 'Keep them', task: 'Per task' }
 const MODE_CHANGED: Record<AgentMode, string> = {
   keep: 'Agents now stay and remember their work until the session ends.',
   task: 'Each agent now does one task and is gone. Waiting agents were let go; those at work finish first.',
@@ -300,10 +335,16 @@ const MODE_CHANGED: Record<AgentMode, string> = {
 
 const CREW_STILL_ON = 'Could not update ~/.claude/master-agents.txt, so master agent is still on.'
 
+/** After each change of the mode: the pane goes by it. */
+async function modeChanged($: EngineInterface) {
+  await modeNow($, true).catch(() => undefined)
+  roleChanged($)
+}
+
 /** After the choice was saved. A waiting agent that can't be marked is still refused more work, by the mode. */
 async function modeChosen($: EngineInterface, mode: AgentMode) {
   if (mode === 'task') await letGo($).catch(() => undefined)
-  roleChanged($)
+  await modeChanged($)
 }
 
 async function chooseMode($: EngineInterface): Promise<AgentMode | null> {
@@ -318,7 +359,7 @@ async function enterCrew($: EngineInterface) {
   if (!(await crewMode($))) await setCrewMode($, 'ask')
   // If this fails the session is on both lists, and master agent holds.
   await setMaster($, false).catch(() => undefined)
-  roleChanged($)
+  await modeChanged($)
 }
 
 /** Turns master agent off. Agents at work go on within their limits; those that wait are let go. */
@@ -326,7 +367,7 @@ async function leaveCrew($: EngineInterface) {
   if (!(await crewMode($))) return
   await setCrewMode($, null)
   await letGo($).catch(() => undefined)
-  roleChanged($)
+  await modeChanged($)
 }
 
 /** What /agent-mode answers, after it has done what it was asked. */

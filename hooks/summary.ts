@@ -1,6 +1,7 @@
 // The group as plain text: the reply of /subs (and /sub-sessions), so the group can be
 // checked from any surface, the mobile app included, which draws no panes.
 import type { Group, LiveState, LiveStatus } from '../types'
+import { isAgent } from './crew-view'
 import { shorten } from './diagram'
 import { queuedIn, settle, stateText } from './live'
 import { STEP_MARK, agentText, contextText, earlierText, fitPath, queuedLabel } from './look'
@@ -71,14 +72,33 @@ function masterAbove({ me, center, others }: Group): LiveStatus | undefined {
   return others.find(one => one.appId !== '' && one.appId === center?.startedIn)
 }
 
+const counted = (count: number, one: string) => `${count} ${one}${count === 1 ? '' : 's'}`
+
+/** Who is around: "2 sessions", in master agent "2 agents, 1 session". */
+function whoText({ crew, others }: Group): string {
+  const agents = others.filter(isAgent).length
+  const sessions = others.length - agents
+  if (crew === undefined) return counted(others.length, 'session')
+
+  return [
+    agents === 0 ? 'No agents yet' : counted(agents, 'agent'),
+    ...(sessions > 0 ? [counted(sessions, 'session')] : []),
+  ].join(', ')
+}
+
+/** What /subs says when nobody is around. */
+function nobodyText({ me, crew }: Group): string {
+  if (crew !== undefined) return 'No agents yet.'
+
+  return me.role === 'none' ? 'No other session was active in the last 30 minutes.' : 'No sub-sessions yet.'
+}
+
 /** The whole group, as /subs replies it. It counts the sessions the diagram counts. */
 export function summaryText(group: Group): string {
-  const { me, others } = group
+  const { others } = group
   const master = masterAbove(group)
   const count = (state: LiveState) => others.filter(one => one.state === state).length
   const counts = ORDER.filter(state => count(state) > 0).map(state => `${count(state)} ${state}`)
-  const nobody = me.role === 'none' ? 'No other session was active in the last 30 minutes.' : 'No sub-sessions yet.'
-  const total = `${others.length} ${others.length === 1 ? 'session' : 'sessions'}: ${counts.join(', ')}`
 
   const rest = others.filter(one => one !== master)
   const busy = [
@@ -90,7 +110,7 @@ export function summaryText(group: Group): string {
   const idle = rest.filter(one => one.state === 'idle').map(idleName)
 
   return [
-    others.length === 0 ? nobody : total,
+    others.length === 0 ? nobodyText(group) : `${whoText(group)}: ${counts.join(', ')}`,
     ...(busy.length > 0 ? [block(busy)] : []),
     ...(idle.length > 0 ? [`Idle: ${idle.join(', ')}`] : []),
   ].join('\n\n')
@@ -99,7 +119,7 @@ export function summaryText(group: Group): string {
 /** One session, as the pane's details show it: what is not known is left out. */
 export function detailText(status: LiveStatus, now: number): string {
   const current = settle(status, now)
-  const { role, state, why, cwd, finished, files, agents, context } = current
+  const { role, state, why, cwd, finished, files, agents, context, report } = current
   const isOver = state === 'idle'
   const { done, total } = progressOf(current.steps, isOver)
   // The state's text would say the queue alone.
@@ -126,6 +146,7 @@ export function detailText(status: LiveStatus, now: number): string {
     agents.length === 0
       ? []
       : ['Subagents:', ...agents.map(one => `• ${line(one.title)}: ${whole(lowerFirst(agentText(one)))}`)],
+    report === undefined ? [] : [`Handover file: ${whole(fitPath(report, MAX_PATH))}`],
     context === null ? [] : [`Context: ${contextText(context)}`],
   ]
 
@@ -150,8 +171,10 @@ export function namedText(group: Group, query: string, now: number): string {
   const found = findByName(group, query)
   const [only] = found
   const asked = shown(query, MAX_LINE)
-  if (only === undefined) return `No session called "${asked}" in this group.`
+  if (only === undefined) {
+    return group.crew ? `No agent or session called "${asked}" here.` : `No session called "${asked}" in this group.`
+  }
   if (found.length === 1) return detailText(only, now)
 
-  return `${found.length} sessions match "${asked}": ${found.map(one => shown(nameOf(one), MAX_LINE)).join(', ')}`
+  return `${found.length} ${group.crew ? '' : 'sessions '}match "${asked}": ${found.map(one => shown(nameOf(one), MAX_LINE)).join(', ')}`
 }

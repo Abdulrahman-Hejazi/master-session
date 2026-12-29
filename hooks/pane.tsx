@@ -1,10 +1,12 @@
 // The pane. In the desktop app a group shows as a diagram, and a node pressed
-// there opens that session's details. Everywhere else, and in a session outside
-// any group, it is a list.
+// there opens that session's details; a session in master agent shows its agents
+// in the same way. Everywhere else, and in any other session outside a group, it
+// is a list.
 import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, On } from 'claude-code'
 
-import type { Group, LiveState, LiveStatus, WorkView } from '../types'
+import type { Group, LiveState, LiveStatus, Me, WorkView } from '../types'
+import { MODE_NAMES, keyOf } from './crew-view'
 import { GLIDE_MS, drawDiagram, sizeIn, type Placed, type Scene } from './diagram'
 import { LOAD_MS, framesAt, type Drawing, type Frames } from './frames'
 import { isAppId, stateText } from './live'
@@ -63,11 +65,13 @@ const LESS_MOTION = 'less-motion'
 
 let diagram: { stop: () => void } | undefined
 
+const hasDiagram = ({ role, isCrew }: Me) => role !== 'none' || isCrew === true
+
 /** Which of the two views the attached surfaces draw; null while the session is off screen, or that is not known. */
 export async function drawnViews($: EngineInterface): Promise<{ isDiagram: boolean; isList: boolean } | null> {
   const surfaces: readonly string[] = await $.session.surfaces().catch(() => [])
   if (surfaces.length === 0) return null
-  const isDiagram = surfaces.includes('desktop') && (await read($, me)).role !== 'none'
+  const isDiagram = surfaces.includes('desktop') && hasDiagram(await read($, me))
 
   return { isDiagram, isList: !isDiagram || surfaces.some(one => one !== 'desktop') }
 }
@@ -131,9 +135,7 @@ function keepDots() {
   dotsEnd = undefined
 }
 
-/** How a session is remembered while its details are open: a /clear changes its id, and names repeat. */
-const keyOf = (status: LiveStatus) => status.appId || status.id
-
+/** Details stay open by keyOf(): a /clear changes a session's id, and names repeat. */
 const sessionAt = ({ center, others }: Group, key: string | null): LiveStatus | undefined =>
   key === null ? undefined : [center, ...others].find(one => one?.appId === key || one?.id === key) ?? undefined
 
@@ -255,6 +257,12 @@ const COUNTED: LiveState[] = ['working', 'waiting', 'idle']
 const countLine = (others: LiveStatus[]) =>
   COUNTED.map(state => `${others.filter(one => one.state === state).length} ${state}`).join(', ')
 
+const headingOf = ({ crew }: Group) => {
+  if (crew === undefined) return 'Session group'
+
+  return crew === 'ask' ? 'Master agent' : `Master agent: ${MODE_NAMES[crew]}`
+}
+
 const nameOf = (status: LiveStatus) => status.title || 'Untitled'
 
 /** What a node's button holds: a picture of nothing. */
@@ -329,7 +337,7 @@ async function groupView($: EngineInterface, table: Table, now: Group, pane: { c
   return (
     <Box flexDirection="column" gap={1}>
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-        <Text bold>Session group</Text>
+        <Text bold>{headingOf(now)}</Text>
         <Button
           key="motion"
           label={isReduced ? 'Motion: off (system setting)' : `Motion: ${isOn ? 'on' : 'off'}`}
@@ -349,7 +357,7 @@ async function groupView($: EngineInterface, table: Table, now: Group, pane: { c
         {frames.next && hold(frames.next.drawing, 0.1)}
         {nodes.map(spot)}
       </Box>
-      <Text dimColor wrap="wrap">Click a session to see its details.</Text>
+      <Text dimColor wrap="wrap">{`Click a ${now.crew ? 'circle' : 'session'} to see its details.`}</Text>
     </Box>
   )
 }
@@ -426,8 +434,9 @@ async function detailsView($: EngineInterface, table: Table, now: Group, status:
         ))}
       </Box>
       <Box flexDirection="column">
-        {head('Subagents')}
-        {status.agents.length === 0 && <Text dimColor>None running</Text>}
+        {head(status.report === undefined ? 'Subagents' : 'Latest handover file')}
+        {status.report !== undefined && <Text dimColor wrap="wrap">{status.report}</Text>}
+        {status.report === undefined && status.agents.length === 0 && <Text dimColor>None running</Text>}
         {status.agents.map(agent => (
           <Box key={`agent-${agent.id}`} flexDirection="row" justifyContent="space-between" gap={1}>
             <Text wrap="truncate-end">{firstLine(agent.title, 140)}</Text>
@@ -469,8 +478,9 @@ export function hookPane(on: On): void {
   // group is doing; each row leads with its name and state, then its progress,
   // what it is doing now, and where. Colour marks state only.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { role } = await read($, me)
-    if (e.surface === 'desktop' && role !== 'none') {
+    const own = await read($, me)
+    const { role } = own
+    if (e.surface === 'desktop' && hasDiagram(own)) {
       const desktop = $.ui.resolve(e)
       const { Text } = desktop
       const now = await read($, group)

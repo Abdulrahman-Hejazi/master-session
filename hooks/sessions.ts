@@ -623,10 +623,14 @@ function agentView(agent: AgentInfo, work: AgentWork | undefined): WorkView {
   }
 }
 
+export async function agentWorkNow($: EngineInterface): Promise<Record<string, AgentWork>> {
+  return read($, agentWork)
+}
+
 /** This session's own subagents, newest first. */
 export async function readAgents($: EngineInterface, now: number): Promise<WorkView[]> {
   const list = await $.agent.list().catch(() => [] as AgentInfo[])
-  const work = await read($, agentWork)
+  const work = await agentWorkNow($)
 
   return list
     .filter(agent => {

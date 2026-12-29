@@ -5,6 +5,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Dot, Group, LiveStatus, Me } from '../types'
+import { MAX_OTHERS, crewNow, keyOf, modeNow, withCrew, type Crew } from './crew-view'
 import { GLIDE_MS } from './diagram'
 import { LOAD_MS } from './frames'
 import { fromTranscript, inGroup, parseStatus, settle } from './live'
@@ -32,8 +33,6 @@ export const DOT_WAIT_MS = 2 * LOAD_MS
 export const DOT_MS = DOT_WAIT_MS + GLIDE_MS
 /** A sub-session quiet for longer is left out. */
 const QUIET_MS = 24 * 60 * 60_000
-/** Nodes around the middle. */
-const MAX_OTHERS = 12
 
 // ---------- the pane ----------
 
@@ -161,8 +160,6 @@ function namesIn(app: AppSessions): Pick<Records, 'titles' | 'archived'> {
 
 // ---------- who is in the group ----------
 
-const keyOf = (status: LiveStatus) => status.appId || status.id
-
 const isSameSession = (a: { id: string; appId: string }, b: { id: string; appId: string }) =>
   (a.appId !== '' && a.appId === b.appId) || a.id === b.id
 
@@ -184,6 +181,10 @@ function sessionsOf(reader: Reader): Seen[] {
 
   return all
 }
+
+/** A session's name: the app knows a new one first. */
+const titleOf = (status: LiveStatus, records: Records | null) =>
+  records?.titles.get(status.id) || records?.titles.get(status.appId) || status.title
 
 /** Whether another session started one of this name: all there is to go by when its brief is not known. */
 function isNamedByOther(status: LiveStatus, all: Seen[], records: Records | null): boolean {
@@ -238,8 +239,7 @@ function groupOf(reader: Reader, ownId: string, now: number): Omit<Group, 'dots'
     .sort((a, b) => (keyOf(a.status) < keyOf(b.status) ? -1 : 1))
   const shown = ({ status }: Seen): LiveStatus => ({
     ...settle(status, now),
-    // The app knows a new name first.
-    title: records?.titles.get(status.id) || records?.titles.get(status.appId) || status.title,
+    title: titleOf(status, records),
   })
 
   return {
@@ -265,7 +265,7 @@ function addDots(reader: Reader, members: LiveStatus[], now: number): boolean {
       const keys = [from.id, from.appId].filter(Boolean).map(one => `${one}/${id}`)
       if (now - at > MESSAGE_FRESH_MS && !keys.some(key => reader.unmet.has(key))) continue
       const isSeen = keys.some(key => reader.sent.has(key))
-      const to = members.find(one => one.appId === peer)
+      const to = members.find(one => keyOf(one) === peer)
       if (!isSeen && to === undefined) for (const key of keys) reader.unmet.set(key, at)
       if (!isSeen && (to === undefined || to === from)) continue
       for (const key of keys) {
@@ -287,19 +287,25 @@ function addDots(reader: Reader, members: LiveStatus[], now: number): boolean {
 // ---------- one read, and following ----------
 
 /** What a pane would draw differently: not the times, nor messages sent, which show as dots. */
-const drawnPart = ({ me, center, others }: Omit<Group, 'dots'>) => {
+const drawnPart = ({ me, center, others, crew }: Omit<Group, 'dots'>) => {
   const part = (status: LiveStatus) => ({
     ...status,
     at: 0,
     messages: status.messages.filter(one => one.direction === 'received'),
   })
 
-  return JSON.stringify([me, center && part(center), others.map(part)])
+  return JSON.stringify([me, center && part(center), others.map(part), crew])
 }
 
 /** The group now, from what the reader knows. */
-function groupNow(reader: Reader, ownId: string, now: number): { group: Group; hasNewDot: boolean } {
-  const people = groupOf(reader, ownId, now)
+function groupNow(
+  reader: Reader,
+  ownId: string,
+  now: number,
+  crew: Crew | null,
+): { group: Group; hasNewDot: boolean } {
+  const named = crew && { ...crew, own: { ...crew.own, title: titleOf(crew.own, reader.records) } }
+  const people = withCrew(groupOf(reader, ownId, now), named)
   const hasNewDot = addDots(reader, people.center ? [people.center, ...people.others] : people.others, now)
 
   return { group: { ...people, dots: reader.dots }, hasNewDot }
@@ -318,7 +324,9 @@ export async function readGroup(
   }
   reader.records = await readRecords($, now, publishedIn(reader))
 
-  return groupNow(reader, await $.session.id(), now).group
+  await modeNow($, true)
+
+  return groupNow(reader, await $.session.id(), now, await crewNow($, now)).group
 }
 
 /**
@@ -350,8 +358,9 @@ export function watchGroup(
       )
     }
     const ownId = await $.session.id()
+    const crew = await crewNow($, startedAt)
     // Read again: a dot sets off when it is seen, not when a slow read began.
-    const { group, hasNewDot } = groupNow(reader, ownId, await $.clock.now())
+    const { group, hasNewDot } = groupNow(reader, ownId, await $.clock.now(), crew)
     const part = `${settings.motion}${drawnPart(group)}`
     if (isStopped || (part === drawn && !hasNewDot)) return
     drawn = part

@@ -35,8 +35,8 @@ export type WorkView = {
 /** What the tool.call hook has seen a subagent do. */
 export type AgentWork = { files: Touch[]; plan: PlanStep[] }
 
-/** This session's own part: its role and the groups (notes-folder ids) it is in. */
-export type Me = { role: Role; groups: string[] }
+/** This session's own part: its role, the groups (notes-folder ids) it is in, and whether it is in master agent. */
+export type Me = { role: Role; groups: string[]; isCrew?: true }
 
 /** What a session is doing, as its status record says. */
 export type LiveState = 'working' | 'waiting' | 'idle'
@@ -91,6 +91,8 @@ export type LiveStatus = {
   context: { tokens: number; window: number; percent: number } | null
   tookMs: number | null
   at: number
+  /** An agent's latest handover file. No session has one, and no status file. */
+  report?: string
 }
 
 /** One agent of the master agent mode, from its first brief on. */
@@ -125,8 +127,17 @@ export type Dot = { from: string; to: string; count: number; at: number }
 /**
  * `center` is null while no master is known, or when it is archived, and outside
  * any group. `ownId` is this session's id among them, left out when it is not there.
+ * `crew` is how agents work, in master agent alone: then this session is the
+ * center, and its agents are among the others.
  */
-export type Group = { me: Me; ownId?: string; center: LiveStatus | null; others: LiveStatus[]; dots: Dot[] }
+export type Group = {
+  me: Me
+  ownId?: string
+  center: LiveStatus | null
+  others: LiveStatus[]
+  dots: Dot[]
+  crew?: AgentMode | 'ask'
+}
 
 /** The pane's pulse: what the person set, and whether their system asks for less motion. */
 export type Motion = { isOn: boolean; isReduced: boolean }
