@@ -9,15 +9,18 @@
 // variables can run programs. A code host's connector known only by an id passes
 // for names that other tools have too, such as create_branch. In a search by the
 // master a name decides what is a file: one without an extension that isn't
-// listed below passes, and a folder such as `billing.api` is refused.
+// listed below passes, and a folder such as `billing.api` is refused. A browser
+// that opens a file:// page shows the master any file.
 import type { AgentType } from '../types'
 import {
   LOOKERS,
   SHELLS,
   SUBSTITUTED,
+  callsMethod,
   commandsOf,
   isEncoded,
   isLooker,
+  isXargs,
   programOf,
   readCommand,
   shellOf,
@@ -44,9 +47,9 @@ export type AgentAt = { cwd: string; home?: string; folder: string; report: stri
 
 // ---------- what a refusal says ----------
 
-const LOOKS = 'status, log, diff, show, blame, ls-files'
-/** What an implementer and a tester may ask git besides; `branch --show-current` and `--version` too. */
-const KNOWS = 'rev-parse, grep, describe, merge-base, ls-tree, cat-file'
+/** What every agent may ask git; `--version` too. */
+const LOOKS = 'status, log, diff, show, blame, ls-files, rev-parse, grep, describe, merge-base, ls-tree, cat-file'
+const GIT_ASKS = `${LOOKS} and branch --show-current`
 
 const MASTER_READS =
   "Master agent: the master doesn't open code. Give this to an explorer or an analyst; " +
@@ -60,6 +63,9 @@ const MASTER_AGENTS =
   `Master agent: the master starts only its own types, without \`isolation\`: the brief names their folder. Use one of ${TYPES.map(type => `master-session:${type}`).join(', ')}.`
 const MASTER_SESSIONS =
   'Master agent: the master writes only to its agents and its own master, and starts no sessions or worktrees. Give the work to one of its agents.'
+const MASTER_WRITES_TO =
+  'Master agent: the master writes only to its agents and its own master. ' +
+  'An agent from before a restart or a /clear is gone: start a new one and name the files it should read.'
 export const MODE_REASON = "Master agent: only the user turns a mode on or off. Leave the modes' skills and lists of sessions to them."
 const CODE_HOST = "Master agent: a code host's connector is for the git agent only. Leave this to the git agent."
 
@@ -73,13 +79,13 @@ const AGENT_HANDOVER =
   'Master agent: in docs/master-agent an agent writes only its own handover file, the one its brief names. The rest is left to the master and the other agents.'
 
 const ONLY_LOOKING =
-  `Master agent: this agent runs only cd, git that looks (${LOOKS}; no \`-c\`) and ${LOOKERS}, also in a pipe, but with no output to a file ` +
-  'and no flag that runs a program or deletes. An implementer or a tester runs the rest, and the git agent changes git.'
+  `Master agent: this agent runs only cd, git that looks (${GIT_ASKS}; no \`-c\`) and ${LOOKERS}. A pipe is fine, but no output to a file ` +
+  'and no flag that writes, deletes or runs a program. An implementer or a tester runs the rest, and the git agent changes git.'
 const ONLY_GIT =
-  `Master agent: the git agent runs only cd, git, gh, glab and ${LOOKERS}, also in a pipe, but with no output to a file ` +
-  'and no flag or git setting that runs a program. An implementer or a tester runs the rest.'
+  `Master agent: the git agent runs only cd, git, gh, glab and ${LOOKERS}. A pipe is fine, but no output to a file ` +
+  'and no flag or git setting that writes, deletes or runs a program. An implementer or a tester runs the rest.'
 const CODER_GIT =
-  `Master agent: with git, gh and glab this agent changes nothing. It may run git ${LOOKS} and ${KNOWS}, without \`-c\` or --output; ` +
+  `Master agent: with git, gh and glab this agent changes nothing. It may run git ${GIT_ASKS}, without \`-c\` or --output; ` +
   'leave the rest to the git agent.'
 const UNREADABLE =
   "Master agent: this command can't be checked, because it is encoded or a quote in it doesn't close. " +
@@ -119,9 +125,10 @@ const OWN_SKILL = /^(master-session:)?master-agent$/
 /** The lists of sessions in either mode. */
 const MODE_LIST = /master-(agents|sessions)\.txt/i
 
-/** With a name it starts a server; with a url it only opens a page. */
-const startsServer = (tool: string, input: Record<string, unknown>) =>
-  tool === 'mcp__Claude_Browser__preview_start' && input.name !== undefined
+const IDE_DIAGNOSTICS = 'mcp__ide__getDiagnostics'
+/** Tools that run something without a command. The preview starts a server by name; with a url it only opens a page. */
+const runsCode = (tool: string, input: Record<string, unknown>) =>
+  tool === 'mcp__ide__executeCode' || (tool === 'mcp__Claude_Browser__preview_start' && input.name !== undefined)
 
 /**
  * Tools of GitHub's and GitLab's own servers, for a connector known only by an
@@ -229,11 +236,15 @@ function editVerdict(type: AgentType, raw: string, at: AgentAt): string | null {
 // ---------- commands ----------
 
 const GIT_LOOKS = new Set(LOOKS.split(', '))
-const GIT_KNOWS = new Set(KNOWS.split(', '))
 /** Options before git's subcommand whose value is the next word. */
 const GIT_VALUE_FLAGS = new Set(['-C', '--git-dir', '--work-tree', '--namespace'])
 /** Options that make a looking subcommand write a file or run a program. */
 const NOT_LOOKING = /^--(ou\w*(=|$)|ext-)/
+const ALSO_NOT_LOOKING = new Map([
+  // `-O` opens a program, also as `-lO`; -e and -f take the rest of the word.
+  ['grep', /^--(op|textc)|^-[^-ef]*O/],
+  ['cat-file', /^--(te|fi(?!lter=))/],
+])
 /** Settings that make git run a program, unless it is a harmless one. */
 const RUNS_PROGRAM =
   /^--config-env|^alias\.[^=]*=\s*!|^(core\.(pager|editor|sshcommand|fsmonitor|hookspath|askpass)|sequence\.editor|diff\.external|gpg\.program|(pager|credential)\..*|.*\.(textconv|command|cmd|driver|clean|smudge|process|helper))=(?!(true|false|cat)?$)/i
@@ -257,38 +268,44 @@ function isGitAllowed(type: AgentType, args: string[]): boolean {
     else if (/^--(config-env|exec-path=)/.test(flag)) settings.push(flag)
     if (GIT_VALUE_FLAGS.has(flag) || flag === '--config-env') at++
   }
-  const isLooking = GIT_LOOKS.has(args[at] ?? '')
-  if (isLooking && args.slice(at + 1).some(arg => NOT_LOOKING.test(arg))) return false
+  const subcommand = args[at] ?? ''
+  const isLooking = GIT_LOOKS.has(subcommand)
+  const refused = [NOT_LOOKING, ALSO_NOT_LOOKING.get(subcommand)]
+  if (isLooking && args.slice(at + 1).some(arg => refused.some(pattern => pattern?.test(arg)))) return false
   if (type === 'git-agent') return !settings.some(setting => RUNS_PROGRAM.test(setting))
   if (settings.length > 0) return false
-  if (isLooking || !isCoder(type)) return isLooking
-  const isAsking = GIT_KNOWS.has(args[at] ?? '') || args.slice(at).join(' ') === 'branch --show-current'
 
-  return isAsking || args.length === 0 || args.join(' ') === '--version'
+  return isLooking || args.slice(at).join(' ') === 'branch --show-current' || args.length === 0 || args.join(' ') === '--version'
 }
 
 const isVcAllowed = (type: AgentType, tool: string, args: string[]) =>
   type === 'git-agent' ||
   (isCoder(type) && (isReadOnlyVc(tool, args) || /^((-R|--repo)[ =]\S+ )?(pr|mr) diff\b/.test(args.join(' '))))
 
+/** Where a script stands: what variables outside it name, and whether its output becomes part of another command. */
+type Around = { vars: Map<string, string>; isSubstituted: boolean }
+const NOTHING_AROUND: Around = { vars: new Map(), isSubstituted: false }
+
 /** Why this type may not run the command, or null when it may. */
-function commandVerdict(type: AgentType, raw: string, shell: Shell): string | null {
+function commandVerdict(type: AgentType, raw: string, shell: Shell, around = NOTHING_AROUND): string | null {
   if (MODE_LIST.test(raw)) return MODE_REASON
   const script = readCommand(raw, shell)
-  if (script !== null) return scriptVerdict(type, script, shell)
+  if (script !== null) return scriptVerdict(type, script, shell, around)
 
   // A quote that doesn't close may hide what follows. With a full shell only git matters.
   return isCoder(type) && !/\b(git|gh|glab)\b/i.test(raw) ? null : UNREADABLE
 }
 
-function scriptVerdict(type: AgentType, script: Script, shell: Shell): string | null {
+const innerOf = (script: Script): Script[] => script.inner.flatMap(inner => [inner, ...innerOf(inner)])
+
+function scriptVerdict(type: AgentType, script: Script, shell: Shell, around: Around): string | null {
   const reason = commandReason(type)
-  if (!isCoder(type) && script.writesFile) return reason
+  if (!isCoder(type) && (script.writesFile || (shell === 'powershell' && callsMethod(script)))) return reason
+  const vars = new Map([...around.vars, ...toolVariables(script.text)])
   for (const inner of script.inner) {
-    const verdict = scriptVerdict(type, inner, shell)
+    const verdict = scriptVerdict(type, inner, shell, { vars, isSubstituted: true })
     if (verdict !== null) return verdict
   }
-  const vars = toolVariables(script.text)
   const commands = commandsOf(script)
   const readers = new Map<string[], Shell>()
   for (const words of commands) {
@@ -300,17 +317,23 @@ function scriptVerdict(type: AgentType, script: Script, shell: Shell): string | 
       const given = wrappedCommand(tool, hereString === -1 ? args : args.slice(0, hereString))
       if (given === '' && !isCoder(type)) return reason
       if (given === '' || given.includes(SUBSTITUTED)) readers.set(words, shellOf(tool))
-      for (const command of [given, ...(hereString === -1 ? [] : args.slice(hereString + 1))]) {
-        const verdict = commandVerdict(type, command, shellOf(tool))
+      const commandLine = given.trim() === SUBSTITUTED ? '' : given
+      for (const command of [commandLine, ...(hereString === -1 ? [] : args.slice(hereString + 1))]) {
+        const verdict = commandVerdict(type, command, shellOf(tool), { ...around, vars })
         if (verdict !== null) return verdict
       }
     } else if (tool === 'git') {
-      if (!isGitAllowed(type, args)) return reason
+      // Without a subcommand of its own, `xargs git` takes that from its input.
+      const isFed = words.slice(0, at).some(isXargs) && args.every(arg => arg.startsWith('-'))
+      if (isFed || !isGitAllowed(type, args)) return reason
     } else if (tool === 'gh' || tool === 'glab') {
       if (!isVcAllowed(type, tool, args)) return reason
     } else if (!isCoder(type)) {
-      const isLooking = isLooker(tool, args) && !words.slice(0, at).includes('xargs')
-      if (!isLooking && !['cd', 'set-location', ''].includes(tool)) return reason
+      if (isLooker(tool, words, at, shell, around.isSubstituted)) {
+        if (isXargs(words[0] ?? '')) continue
+      } else if (!['cd', 'set-location', ''].includes(tool)) {
+        return reason
+      }
     }
     // `xargs git log` or `GIT_EXTERNAL_DIFF=x git diff`: what stands before git counts too.
     const isOnlyLooking = !isCoder(type) && type !== 'git-agent'
@@ -318,9 +341,10 @@ function scriptVerdict(type: AgentType, script: Script, shell: Shell): string | 
   }
   // A shell without a command runs its input, and one given `"$(…)"` that output:
   // a here-document, or what the other commands print.
-  const others = [...commands.filter(words => !readers.has(words)), ...script.inner.flatMap(commandsOf)]
+  const inner = innerOf(script)
+  const others = [...commands.filter(words => !readers.has(words)), ...inner.flatMap(commandsOf)]
   const run = [
-    ...[script, ...script.inner].flatMap(({ inputs }) => inputs),
+    ...[script, ...inner].flatMap(({ inputs }) => inputs),
     ...others.flatMap(words => [words.slice(1).join(' '), words.join(' ')]),
   ]
   for (const reader of new Set(readers.values())) {
@@ -349,14 +373,14 @@ export function masterVerdict(tool: string, input: Record<string, unknown>, at: 
     const isMarkdownOnly = textOf(input.glob) ? isMarkdownGlob(textOf(input.glob)) : /^(md|markdown)$/i.test(textOf(input.type))
     return isMarkdownOnly && !isInFile ? null : MASTER_READS
   }
-  if (tool === 'LSP') return MASTER_READS
+  if (tool === 'LSP' || tool === IDE_DIAGNOSTICS) return MASTER_READS
   if (EDIT_TOOLS.has(tool)) {
     const paths = editTargets(tool, input).map(raw => pathOf(raw ?? ''))
     if (!paths.every(isMarkdown)) return MASTER_EDITS
     return paths.some(path => isInHandovers(path) && !path.endsWith('/00-plan.md')) ? MASTER_HANDOVER : null
   }
   const isTerminal = tool.startsWith('mcp__terminal__') && tool !== READ_TERMINAL
-  if (COMMAND_TOOLS.has(tool) || isTerminal || startsServer(tool, input)) return MASTER_RUNS
+  if (COMMAND_TOOLS.has(tool) || isTerminal || runsCode(tool, input)) return MASTER_RUNS
   if (tool === 'Workflow') return MASTER_AGENTS
   if (AGENT_TOOLS.has(tool)) {
     return typeOf(textOf(input.subagent_type)) !== null && !input.isolation ? null : MASTER_AGENTS
@@ -364,7 +388,9 @@ export function masterVerdict(tool: string, input: Record<string, unknown>, at: 
   if (tool === 'SendMessage' || tool === APP_MESSAGE) {
     const to = textOf(tool === APP_MESSAGE ? input.session_id : input.to)
     const isKnown = to === at.ownMaster || (tool === 'SendMessage' && at.agents.includes(to))
-    return to !== '' && isKnown ? null : MASTER_SESSIONS
+    if (to !== '' && isKnown) return null
+
+    return tool === 'SendMessage' ? MASTER_WRITES_TO : MASTER_SESSIONS
   }
   if (SESSION_STARTS.has(tool) || WORKTREE_TOOLS.has(tool)) return MASTER_SESSIONS
   if (tool === 'Skill' && MODE_SKILL.test(textOf(input.skill))) {
@@ -385,7 +411,7 @@ export function agentVerdict(type: AgentType, tool: string, input: Record<string
   }
   const shells = COMMAND_TOOLS.get(tool)
   if (shells) return shells.map(shell => commandVerdict(type, textOf(input.command), shell)).find(verdict => verdict !== null) ?? null
-  if (startsServer(tool, input)) return isCoder(type) ? null : commandReason(type)
+  if (runsCode(tool, input)) return isCoder(type) ? null : commandReason(type)
   if (type === 'git-agent' || tool === PR_STATUS) return null
   if (WORKTREE_TOOLS.has(tool)) return AGENT_WORKTREE
 

@@ -15,7 +15,7 @@ export type Script = {
   writesFile: boolean
   /** Here-documents: text, unless a shell reads it. */
   inputs: string[]
-  /** The commands in `$(…)` or backticks inside double quotes. */
+  /** The commands whose output stands in a word: in `$(…)`, in backticks and, for PowerShell, in an argument's `(…)`. */
   inner: Script[]
 }
 
@@ -27,8 +27,12 @@ const TO_NOWHERE = />>?[ \t]*(?:&\d+|&-|\/dev\/null|\$null|nul)(?=[\s;|&)`]|$)/i
 const BLOCK_COMMENT = /<#[\s\S]*?#>/y
 const HERE_STRING = /@(["'])[ \t]*\r?\n/y
 const NEW_LINE = /\r?\n/y
+/** Without a bracket in it, `$((…))` is always a sum and runs nothing. */
+const SUM = /\$\(\([\w\s+\-*/%<>]*\)\)/y
+/** In PowerShell, what makes the `(…)` after it an argument: a word and a space, unless that word is its own. */
+const TAKES_ARGUMENT = /(?:^|[;|&(){}\n])[ \t]*(?!(?:if|elseif|while|until|for|foreach|switch|return|\$[\w:]+\s*\+?=)[ \t]*(?:[^;|&(){}\n]*=[ \t]*)?$)[^\s;|&(){}][^;|&(){}\n]*[ \t]$/i
 
-/** What stands in a quoted word where a command's output comes. */
+/** What stands in a word where a command's output comes. */
 export const SUBSTITUTED = '$()'
 
 /** The word that follows a string given to a variable of PowerShell: `$m = 'ls'` runs nothing, `$m = ls` does. */
@@ -60,6 +64,21 @@ export function readCommand(source: string, shell: Shell): Script | null {
     return text
   }
 
+  /** Takes what the shell replaces by a command's output, or by a sum: `$(…)` and backticks. Null when `at` is at none. */
+  const substituted = (script: Script): string | null => {
+    const sum = isSh ? matchAt(SUM) : null
+    if (sum) {
+      at += sum[0].length
+      return '0'
+    }
+    const isBacktick = isSh && source[at] === '`'
+    if (!isBacktick && !source.startsWith('$(', at)) return null
+    at += isBacktick ? 1 : 2
+    script.inner.push(read(isBacktick ? '`' : ')'))
+
+    return SUBSTITUTED
+  }
+
   /** Text in double quotes, up to `end`; the commands in it go to `script`. */
   const expanded = (script: Script, end: string): string => {
     let text = ''
@@ -73,17 +92,10 @@ export function readCommand(source: string, shell: Shell): Script | null {
       if (ch === escape && (!isSh || '"\\$`\n'.includes(next))) {
         text += next === '\n' ? '' : next
         at += 2
-      } else if (ch === '$' && next === '(') {
-        at += 2
-        script.inner.push(read(')'))
-        text += SUBSTITUTED
-      } else if (isSh && ch === '`') {
-        at++
-        script.inner.push(read('`'))
-        text += SUBSTITUTED
       } else {
-        text += ch
-        at++
+        const output = substituted(script)
+        text += output ?? ch
+        if (output === null) at++
       }
     }
     isClosed = false
@@ -135,8 +147,7 @@ export function readCommand(source: string, shell: Shell): Script | null {
   const read = (end: string): Script => {
     const script: Script = { text: '', writesFile: false, inputs: [], inner: [] }
     const documents: { end: string; isLiteral: boolean }[] = []
-    /** The open brackets: true for `$(`, whose `)` is part of a word. */
-    const brackets: boolean[] = []
+    let brackets = 0
     let isAfterGroup = false
     const isWordStart = () => /^$|[\s;|&(]/.test(script.text.slice(-1)) || (isAfterGroup && script.text.endsWith(')'))
     const addString = (text: string) => {
@@ -147,7 +158,8 @@ export function readCommand(source: string, shell: Shell): Script | null {
       const ch = source[at] ?? ''
       const next = source[at + 1] ?? ''
       let match: RegExpExecArray | null = null
-      if (ch === end && brackets.length === 0) {
+      let output: string | null = null
+      if (ch === end && brackets === 0) {
         at++
         return script
       }
@@ -163,6 +175,12 @@ export function readCommand(source: string, shell: Shell): Script | null {
           script.text += next === '\\' ? next : quote(next)
           at += 2
         }
+      } else if ((output = substituted(script)) !== null) {
+        addString(output)
+      } else if (!isSh && ch === '(' && TAKES_ARGUMENT.test(script.text.slice(-500))) {
+        at++
+        script.inner.push(read(')'))
+        addString(SUBSTITUTED)
       } else if (ch === '#' && isWordStart()) {
         const lineEnd = source.indexOf('\n', at)
         at = lineEnd === -1 ? source.length : lineEnd
@@ -210,8 +228,11 @@ export function readCommand(source: string, shell: Shell): Script | null {
         script.text += match ? ' ' : '>'
         at += match ? match[0].length : 1
       } else {
-        if (ch === '(') brackets.push(script.text.endsWith('$'))
-        if (ch === ')') isAfterGroup = !brackets.pop()
+        if (ch === '(') brackets++
+        if (ch === ')') {
+          brackets = Math.max(0, brackets - 1)
+          isAfterGroup = true
+        }
         script.text += ch
         at++
       }
@@ -232,7 +253,7 @@ export function readCommand(source: string, shell: Shell): Script | null {
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '.'])
 /** Programs that run the command after them, each with its flags that take the next word: `xargs -d '\n'`, `env -u NAME`. */
 const RUNNERS = new Map<string, RegExp>([
-  ['xargs', /^(-[adEILnPs]|--(arg-file|delimiter|max-lines|max-args|max-procs|max-chars))$/],
+  ['xargs', /^(-[adEILnPs]|--(arg-file|delimiter|max-args|max-procs|max-chars))$/],
   ['env', /^(-[uC]|--(unset|chdir))$/],
   ['timeout', /^(-[ks]|--(kill-after|signal))$/],
   ['sudo', /^(-[ughpCDRTUrt]|--(user|group|host|prompt|chdir|chroot|other-user|role|type))$/],
@@ -303,23 +324,143 @@ export function programOf(words: string[], vars: Map<string, string>, isWary: bo
 // ---------- programs that only look ----------
 
 /** As a refusal names them. */
-export const LOOKERS = 'grep, rg, ls, cat, head, tail, wc, pwd and find'
-/** Each program that only looks, with the flags that make it run another, delete or write. */
-const LOOKING = new Map<string, RegExp | null>([
-  ['rg', /^--(pre|hostname-bin)(=|$)/],
-  ['find', /^-(exec|ok|delete|fprint|fls)/],
-  ...[
-    'grep', 'egrep', 'fgrep', 'ls', 'cat', 'head', 'tail', 'wc', 'pwd',
-    'get-content', 'get-childitem', 'select-string', 'get-location',
-  ].map((name): [string, null] => [name, null]),
-])
+export const LOOKERS =
+  "echo, grep, rg, find, ls, cat, head, tail, wc, cut, sort, uniq, pwd, `sed -n '10,40p' <file>`, " +
+  'xargs only with echo, grep, ls, cat, head, tail, wc or cut, and in PowerShell Get-Content, Get-ChildItem, Get-Location, ' +
+  'Select-String, Select-Object, Sort-Object, Measure-Object, Out-String, Write-Output and Test-Path'
 
-/** Whether a program with these arguments only looks at files or at what is piped to it. */
-export function isLooker(tool: string, args: string[]): boolean {
-  const refused = LOOKING.get(tool)
+/** Arguments the shell fills in, such as `$x` and `{a,b}`: they can become an option, or several words. */
+const isFilledIn = (arg: string) => /\$|\{.*(,|\.\.).*\}/s.test(arg)
 
-  return refused !== undefined && !args.some(arg => refused?.test(arg))
+const SORT_FLAGS =
+  /^--(numeric-sort|reverse|unique|ignore-case|version-sort|human-numeric-sort|general-numeric-sort|month-sort|random-sort|dictionary-order|ignore-leading-blanks|ignore-nonprinting|check|merge|stable|zero-terminated|debug|(key|field-separator|sort|check|parallel|batch-size|buffer-size)=.*)$/
+/** Sort-Object's. The sort of Linux and macOS would read others, such as `-Bottom`, as `-o`. */
+const SORT_OBJECT_FLAGS = /^-(property|descending|unique|casesensitive|top|stable)$/i
+
+/** No `-o`, in any spelling, also Windows' own `/O`, and no `--compress-program`: only what is known to be harmless. */
+function isSortLooking(args: string[], shell: Shell): boolean {
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] ?? ''
+    if (isFilledIn(arg) || /^\/{1,2}o[a-z]*(:.*)?$/i.test(arg)) return false
+    if (!/^-./.test(arg) || arg === '--' || SORT_FLAGS.test(arg)) continue
+    if (shell === 'powershell' && SORT_OBJECT_FLAGS.test(arg)) continue
+    const short = /^-[bdfgiMhnRrVcCmsuz]*([kSt](.*))?$/s.exec(arg)
+    if (!short) return false
+    if (short[1] !== undefined && short[2] === '' && isFilledIn(args[++at] ?? '')) return false
+  }
+
+  return true
 }
+
+/** The second file that uniq is given is the one it writes. */
+function isUniqLooking(args: string[]): boolean {
+  let files = 0
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at] ?? ''
+    if (isFilledIn(arg) || /[*?[]/.test(arg)) return false
+    if (arg === '<') at++
+    else if (arg.startsWith('<') || arg === '--') continue
+    else if (!/^-./.test(arg)) files++
+    else if (/^-[cdDiuz]*[fsw]$/.test(arg)) {
+      if (!/^\d+$/.test(args[++at] ?? '')) return false
+    } else if (
+      !/^-[cdDiuz]*([fsw]\d+)?$/.test(arg) &&
+      !/^--(count|repeated|ignore-case|unique|zero-terminated|(all-repeated|group)(=\w+)?|(skip-fields|skip-chars|check-chars)=\d+)$/.test(arg)
+    ) {
+      return false
+    }
+  }
+
+  return files <= 1
+}
+
+const LINES = String.raw`(\d+|\$)(,(\+?\d+|\$))? *p`
+const PRINTS_LINES = new RegExp(`^ *${LINES}( *; *${LINES})* *;? *$`)
+
+/** `-n` and lines to print, nothing else: sed's own commands can write files and run programs. */
+function isSedLooking(args: string[]): boolean {
+  if (!/^(-n|--quiet|--silent)$/.test(args[0] ?? '')) return false
+  let at = 1
+  if (args[at] === '-e') {
+    for (; args[at] === '-e'; at += 2) if (!PRINTS_LINES.test(args[at + 1] ?? '')) return false
+  } else if (!PRINTS_LINES.test(args[at++] ?? '')) {
+    return false
+  }
+
+  // GNU sed takes options after the files too.
+  return args.slice(at).every(arg => !/^-./.test(arg) && !isFilledIn(arg))
+}
+
+/** Programs that are given each argument by xargs: none has an option that writes or runs something. */
+const FED = new Set(['echo', 'grep', 'egrep', 'fgrep', 'ls', 'cat', 'head', 'tail', 'wc', 'cut'])
+
+export const isXargs = (word: string) => /(^|[\\/])xargs(\.exe)?$/i.test(word)
+
+/** Only flags that every xargs reads the same way, so that the program is surely the one that is checked. */
+function isXargsLooking(args: string[]): boolean {
+  let at = 0
+  let replaced: string | undefined
+  for (; /^-/.test(args[at] ?? ''); at++) {
+    const arg = args[at] ?? ''
+    if (/^-[0rtx]*[nLPs]$/.test(arg)) {
+      if (!/^\d+$/.test(args[++at] ?? '')) return false
+    } else if (arg === '-d') {
+      at++
+    } else if (arg.startsWith('-I')) {
+      replaced = arg.slice(2) || args[++at]
+      if (!replaced) return false
+    } else if (!/^(-[0rtx]+|-[0rtx]*[nLPs]\d+|-d.+|--(null|no-run-if-empty|verbose|exit|max-(args|procs|chars)=\d+|delimiter=.+))$/s.test(arg)) {
+      return false
+    }
+  }
+  if (args.slice(0, at).some(isFilledIn)) return false
+  const program = args[at]
+  if (program === undefined) return true
+  // `-I grep` would put its input in the place of the program.
+  if (replaced !== undefined && program.includes(replaced)) return false
+
+  return FED.has((program.split(/[\\/]/).pop() ?? '').toLowerCase().replace(/\.exe$/, ''))
+}
+
+const ANY = () => true
+/** `{-delete,-print}` is looked into too. */
+const without = (refused: RegExp) => (args: string[]) =>
+  !args.some(arg => [arg, ...arg.split(/[{},]/)].some(part => refused.test(part)))
+/** Each program that only looks, and with which arguments it does. */
+const LOOKING = new Map<string, (args: string[], shell: Shell) => boolean>([
+  ['rg', without(/^--(pre|hostname-bin)(=|$)/)],
+  ['find', without(/^-(exec|ok|delete|fprint|fls)/)],
+  ['sort', isSortLooking],
+  ['uniq', isUniqLooking],
+  ['sed', isSedLooking],
+  ...[
+    'echo', 'grep', 'egrep', 'fgrep', 'ls', 'dir', 'cat', 'head', 'tail', 'wc', 'cut', 'pwd',
+    'get-content', 'get-childitem', 'get-location', 'select-string', 'select-object', 'sort-object',
+    'measure-object', 'out-string', 'write-output', 'test-path',
+  ].map((name): [string, () => boolean] => [name, ANY]),
+])
+/** PowerShell's short names. Elsewhere some of them are other programs. */
+const ALIASES = new Map([
+  ['gc', 'get-content'], ['gci', 'get-childitem'], ['gl', 'get-location'], ['sls', 'select-string'],
+  ['select', 'select-object'], ['measure', 'measure-object'], ['write', 'write-output'],
+])
+const SAYS_TEXT = new Set(['echo', 'write-output'])
+
+/**
+ * Whether a program only looks at files or at what is piped to it. `words` is
+ * its whole command, and its name stands at `at`. In a substitution text of the
+ * command's own could become an option or a program, so nothing may print it there.
+ */
+export function isLooker(tool: string, words: string[], at: number, shell: Shell, isSubstituted: boolean): boolean {
+  if (isXargs(words[0] ?? '')) return !isSubstituted && isXargsLooking(words.slice(1))
+  if (words.slice(0, at).some(isXargs)) return false
+  const name = (shell === 'powershell' && ALIASES.get(tool)) || tool
+
+  return !(isSubstituted && SAYS_TEXT.has(name)) && (LOOKING.get(name)?.(words.slice(at + 1), shell) ?? false)
+}
+
+/** Whether a PowerShell script calls a method, such as `$_.Delete()`: what one does can't be told. */
+export const callsMethod = (script: Script) => /(\.|::)[^\s;|&(){}]*\(/.test(script.text.replace(/'[^']*'/g, '_'))
 
 // ---------- shells in a command ----------
 

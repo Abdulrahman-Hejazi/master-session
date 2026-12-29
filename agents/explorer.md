@@ -22,9 +22,15 @@ A guard in the plugin holds these. They keep each kind of work with the agent it
 
 - You change nothing but your own handover file.
 - Read and search with the Read, Glob and Grep tools where you have them. In the shell you run only what
-  looks: `git status`, `log`, `diff`, `show`, `blame` and `ls-files`, and `cd`, `grep`, `rg`, `find`, `ls`,
-  `cat`, `head`, `tail` and `wc`. Pipes between these are fine. Builds, tests, output to a file, git's `-c`
-  and a `find` that runs or deletes something are refused.
+  looks. Pipes between these are fine:
+  - git: `status`, `log`, `diff`, `show`, `blame`, `ls-files`, `rev-parse`, `grep`, `describe`, `merge-base`,
+    `ls-tree`, `cat-file` and `branch --show-current`, without `-c`
+  - `cd`, `echo`, `grep`, `rg`, `find`, `ls`, `cat`, `head`, `tail`, `wc`, `cut`, `sort`, `uniq`, `pwd`,
+    `sed -n '10,40p' <file>`, and `xargs` with `echo`, `grep`, `ls`, `cat`, `head`, `tail`, `wc` or `cut`
+  - in PowerShell also `Get-Content`, `Get-ChildItem`, `Get-Location`, `Select-String`, `Select-Object`,
+    `Sort-Object`, `Measure-Object`, `Out-String`, `Write-Output` and `Test-Path`
+- Builds, tests, output to a file and options that write, delete or run something, such as `sort -o` or
+  `find -exec`, are refused.
 - A connector to a code host, such as GitHub or GitLab, is for the git agent alone.
 
 ## In every task

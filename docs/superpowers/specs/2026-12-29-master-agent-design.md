@@ -104,20 +104,27 @@ the middle of its diagram, with its own master as one more circle, and still rep
 
 | Type | Job | May change | Shell | Model |
 | --- | --- | --- | --- | --- |
-| Explorer | finds where things are in the code | nothing | git that only looks | Haiku |
-| Analyst | works out what it means: causes, impact, options | nothing | git that only looks | Opus |
-| Planner | writes the detailed steps for large work | nothing | git that only looks | Opus |
+| Explorer | finds where things are in the code | nothing | only what looks | Haiku |
+| Analyst | works out what it means: causes, impact, options | nothing | only what looks | Opus |
+| Planner | writes the detailed steps for large work | nothing | only what looks | Opus |
 | Implementer | writes code, fixes bugs, builds | any project file | all but git that changes something | Opus |
 | Tester | writes and runs tests | test files | all but git that changes something | Opus |
-| Reviewer | checks finished work with fresh eyes | nothing | git that only looks | Opus |
-| Docs writer | READMEs, guides, release notes | `.md` and `.txt` files | git that only looks | Sonnet |
-| Git agent | branches, commits, pushes, pull requests | nothing with the edit tools | `git`, `gh` and `glab` only | Sonnet |
+| Reviewer | checks finished work with fresh eyes | nothing | only what looks | Opus |
+| Docs writer | READMEs, guides, release notes | `.md` and `.txt` files | only what looks | Sonnet |
+| Git agent | branches, commits, pushes, pull requests | nothing with the edit tools | `git`, `gh`, `glab` and what looks | Sonnet |
 
 - **Each agent edits only its own handover files.** That holds for the implementer and the docs writer too,
   whatever else they may change, and for the master: it edits `00-plan.md` and only reads the others.
-- "Git that only looks": `status`, `log`, `diff`, `show`, `blame`, `ls-files`, with no output to a file.
-- The types with that shell, and the git agent, may also run programs that only look: `grep`, `rg`, `find`, `ls`,
-  `cat`, `head`, `tail`, `wc`. On macOS and Linux, Claude Code has no search tools of its own beside the shell.
+- "Only what looks", also in a pipe, but with no output to a file and no option that writes, deletes or runs
+  something:
+  - git: `status`, `log`, `diff`, `show`, `blame`, `ls-files`, `rev-parse`, `grep`, `describe`, `merge-base`,
+    `ls-tree`, `cat-file` and `branch --show-current`
+  - `cd`, `echo`, `grep`, `rg`, `find`, `ls`, `cat`, `head`, `tail`, `wc`, `cut`, `sort`, `uniq`, `pwd`, `sed -n`
+    with the lines to print, and `xargs` with `echo`, `grep`, `ls`, `cat`, `head`, `tail`, `wc` or `cut`
+  - in PowerShell also `Get-Content`, `Get-ChildItem`, `Get-Location`, `Select-String`, `Select-Object`,
+    `Sort-Object`, `Measure-Object`, `Out-String`, `Write-Output` and `Test-Path`
+
+  On macOS and Linux, Claude Code has no search tools of its own beside the shell.
 - **Where they work:** each brief names one repository or folder, which must be the folder the master was
   started in, one below it, or one the user named. The agent reads that repository's `CLAUDE.md`. Claude
   Code's own permission questions still apply to other folders; the plugin adds no second check there.

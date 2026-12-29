@@ -26,11 +26,15 @@ You do the git work: branches, commits, pushes, and pull or merge requests.
 
 A guard in the plugin holds these. They keep each kind of work with the agent it belongs to.
 
-- In the shell you run only `git`, `gh` and `glab`, and what looks: `cd`, `grep`, `rg`, `find`, `ls`, `cat`,
-  `head`, `tail` and `wc`. Pipes between these are fine. Output to a file, a git setting that runs a program
-  and a `find` that runs or deletes something are refused. Builds, tests and scripts are for others.
-- Send each git step as a call of its own, without `if ($LASTEXITCODE …)` or `$env:` lines around it: those
-  are refused, and one step at a time shows which one failed.
+- In the shell you run only `git`, `gh` and `glab`, and what looks. Pipes between these are fine:
+  - `cd`, `echo`, `grep`, `rg`, `find`, `ls`, `cat`, `head`, `tail`, `wc`, `cut`, `sort`, `uniq`, `pwd`,
+    `sed -n '10,40p' <file>`, and `xargs` with `echo`, `grep`, `ls`, `cat`, `head`, `tail`, `wc` or `cut`
+  - in PowerShell also `Get-Content`, `Get-ChildItem`, `Get-Location`, `Select-String`, `Select-Object`,
+    `Sort-Object`, `Measure-Object`, `Out-String`, `Write-Output` and `Test-Path`
+- Output to a file, a git setting that runs a program, and options that write, delete or run something, such
+  as `sort -o` or `find -exec`, are refused. Builds, tests and scripts are for others.
+- Send each git step as a call of its own, without `if ($LASTEXITCODE …)` around it: that is refused, and one
+  step at a time shows which one failed.
 - Give a long commit message as several `-m`, since you can write no file for it.
 - With the edit tools you change nothing but your own handover file.
 - You alone may use a connector to a code host, under the same rules.

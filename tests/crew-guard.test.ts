@@ -14,6 +14,7 @@ const AGENT: AgentAt = { cwd: SHOP, home: 'C:/Users/me', folder: SHOP, report: `
 
 const bash = (command: string): Call => ['Bash', { command }]
 const write = (file_path: string): Call => ['Write', { file_path, content: '' }]
+const powershell = (command: string): Call => ['PowerShell', { command }]
 const edit = (file_path: string): Call => ['Edit', { file_path, old_string: 'a', new_string: 'b' }]
 /** Tools that make another session run. */
 const SESSION_TOOLS: Call[] = [
@@ -104,6 +105,7 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       ['Glob', { pattern: '*.{md,ts}' }],
       ['Glob', {}],
       ['LSP', { operation: 'hover' }],
+      ['mcp__ide__getDiagnostics', {}],
     ],
   },
   {
@@ -123,6 +125,7 @@ const MASTER_ROWS: { name: string; allowed?: Call[]; refused?: Call[] }[] = [
       bash('grep x README.md'),
       ['mcp__terminal__open_terminal_tab', {}],
       ['mcp__Claude_Browser__preview_start', { name: 'web' }],
+      ['mcp__ide__executeCode', { code: 'x' }],
     ],
   },
   {
@@ -214,6 +217,13 @@ test("the master's refusals say which agent does it instead", () => {
   expect(reason(edit('src/a.ts'))).toMatch(/implementer.*tester.*docs writer/)
   expect(reason(bash('npm test'))).toMatch(/implementer.*tester.*git agent/)
   expect(reason(['mcp__github__get_commit', {}])).toMatch(/git agent/)
+  expect(reason(['mcp__ide__executeCode', {}])).toBe(reason(bash('npm test')))
+  expect(reason(['mcp__ide__getDiagnostics', {}])).toBe(reason(['LSP', {}]))
+  // After a restart its agents of before are unknown.
+  const gone = /writes only to its agents.*restart or a \/clear is gone: start a new one and name the files/
+  expect(reason(['SendMessage', { to: 'a9f8e7', message: 'x' }])).toMatch(gone)
+  expect(reason(['mcp__ccd_session__start_session', {}])).toMatch(/starts no sessions/)
+  expect(reason(['mcp__ccd_session_mgmt__send_message', { session_id: 'local_other' }])).toMatch(/starts no sessions/)
 })
 
 // ---------- the agents ----------
@@ -308,6 +318,197 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
     allowedFor: ALL,
   },
   {
+    name: 'look with the everyday commands of a shell',
+    calls: [
+      'git status && echo "---" && git diff --stat',
+      'git log --format=%an | sort | uniq -c | sort -rn',
+      "sed -n '10,40p' a.ts",
+      "git show HEAD:a.ts | sed -n '10,$p'",
+      "sed -n -e 5p -e '8,+3p' a.ts b.ts",
+      'sed --quiet "1,5p;9p" a.ts',
+      'find . -name "*.ts" | xargs grep -l x',
+      'find . -print0 | xargs -0 -n 1 grep -c x',
+      'git ls-files | xargs -d "\\n" -r wc -l',
+      'git ls-files | xargs -I{} head -3 {}',
+      'ls | xargs cat',
+      'echo $(git rev-parse HEAD)',
+      'echo "on $(git branch --show-current)"',
+      'echo -n a; echo; echo "a > b"',
+      'cut -d, -f1 a.csv | sort -t, -k2,2n -u',
+      'sort -k 2 --reverse --key=1 a.txt | uniq -f 1 -d',
+      'sort --field-separator=o a.txt; sort -to a.txt',
+      'uniq a.txt; uniq < a.txt; uniq -c -',
+      'uniq --count --skip-fields=2 a.txt',
+      'dir src',
+    ].map(bash),
+    allowedFor: ALL,
+  },
+  {
+    name: 'ask git what it knows',
+    calls: [
+      'git rev-parse HEAD',
+      'git grep -n x -- src',
+      'git grep -e Only -A3 --or -e x',
+      'git describe --tags',
+      'git merge-base main HEAD',
+      'git ls-tree HEAD',
+      'git cat-file -p HEAD',
+      'git branch --show-current',
+      'git -C ../x branch --show-current',
+      'git --version',
+      'git diff $(git merge-base main HEAD)',
+      'git diff $(git merge-base main HEAD)..HEAD -- src',
+    ].map(bash),
+    allowedFor: ALL,
+  },
+  {
+    name: 'look with the everyday commands of PowerShell',
+    calls: [
+      'git log | Select-Object -First 5',
+      'git diff --stat | Out-String',
+      'Write-Output "---"; git status',
+      'Test-Path src/a.ts',
+      'Get-ChildItem src | Measure-Object',
+      'gc a.ts | select -Skip 10 -First 5',
+      'gci -Recurse src -Filter *.ts | measure',
+      'dir src | Sort-Object Length -Descending | Select-Object Name, Length',
+      'gci src | sort LastWriteTime -Descending | select -First 3',
+      'echo "a.b(c)"; pwd',
+      'Get-Content (git ls-files a.ts)',
+    ].map(powershell),
+    allowedFor: ALL,
+  },
+  {
+    name: 'let none of the everyday commands write, run another or change a file',
+    calls: [
+      'sort -o b.ts a.ts',
+      'cat a.ts | sort -o b.ts',
+      'sort -ob.ts a.ts',
+      'sort -ro b.ts a.ts',
+      'sort -bottom a.ts',
+      'sort a.ts -uob.ts',
+      'sort --output=b.ts a.ts',
+      'sort --output b.ts a.ts',
+      'sort --outp=b.ts a.ts',
+      'sort --o b.ts a.ts',
+      'sort --compress-program=./x a.ts',
+      'sort --compress-program ./x a.ts',
+      'sort --comp=./x a.ts',
+      'sort.exe a.ts /O b.ts',
+      'sort.exe a.ts //output b.ts',
+      '"C:/Windows/System32/sort.exe" a.ts /OUT b.ts',
+      'sort $(echo -ob.ts) a.ts',
+      'sort "$(echo -ob.ts)" a.ts',
+      'git log `echo --output=b.ts`',
+      'uniq a.ts b.ts',
+      'uniq -c a.ts b.ts',
+      'uniq a.ts -c b.ts',
+      'uniq -f 1 a.ts b.ts',
+      'uniq -- a.ts b.ts',
+      'uniq - b.ts',
+      'sort {-ob.ts,a.ts}',
+      'uniq {a,b}.ts',
+      'sed -n 1p {-i,a.ts}',
+      'ls | xargs -I {x,rm} grep a.ts',
+      'ls | xargs -d {x,rm} grep a.ts',
+      'find . {-delete,-print}',
+      'uniq a.ts $(git ls-files b.ts)',
+      'uniq $(git ls-files)',
+      'sort $(git log -1 --format=-ob.ts) a.ts',
+      'uniq *.ts',
+      "sed -i 's/a/b/' a.ts",
+      "sed -n -i 1,5p a.ts",
+      'sed -n 1,5p a.ts -i',
+      'sed -n 1,5p a.ts --in-place=.bak',
+      'sed -n 1,5p a.ts -I .bak',
+      "sed -n 'w b.ts' a.ts",
+      "sed -n '1,5w b.ts' a.ts",
+      "sed -n '1,5p;w b.ts' a.ts",
+      "sed -n -e 1p -e 'w b.ts' a.ts",
+      "sed -n '1e rm a.ts' a.ts",
+      "sed -n '1,5p\nw b.ts' a.ts",
+      'sed -n 1p -f x.sed a.ts',
+      'sed 1,5p a.ts',
+      'sed s/a/b/ a.ts',
+      'ls | xargs rm',
+      'ls | xargs find',
+      'ls | xargs find . -name',
+      'ls | xargs rg x',
+      'ls | xargs sort',
+      'ls | xargs uniq',
+      'ls | xargs sed -n 1p',
+      "ls | xargs sh -c 'rm a.ts'",
+      'ls | xargs env rm',
+      'ls | xargs xargs rm',
+      'ls | /usr/bin/xargs find .',
+      'ls | xargs -J grep grep rm grep',
+      'ls | xargs -J grep rm grep',
+      'ls | xargs -R grep rm x',
+      'echo rm | xargs -I grep grep a.ts',
+      'echo rm | xargs -Igrep grep a.ts',
+      'echo rm | xargs -I e grep a.ts',
+      'echo rm | xargs -igrep grep a.ts',
+      'echo rm | xargs --replace=grep grep a.ts',
+      'echo a.ts | xargs --max-lines rm grep',
+      'echo rm a.ts | sh',
+      '$(echo rm a.ts)',
+      '`echo rm a.ts`',
+      'ls; `echo rm a.ts`',
+      'if $(echo rm a.ts); then ls; fi',
+      'echo a > b.ts',
+      'echo a >> b.ts',
+      'echo a | tee b.ts',
+      'echo $(npm test)',
+      'echo a & npm test',
+      'gci write a.go',
+      'select a',
+    ].map(bash),
+    allowedFor: CODERS,
+  },
+  {
+    name: 'let none of the everyday commands of PowerShell change a file or run another',
+    calls: [
+      'gci src | select { Remove-Item a.ts }',
+      "gci src | select @{ n = 'x'; e = { Remove-Item a.ts } }",
+      'gci a.ts | select { $_.Delete() }',
+      'gci a.ts | select { echo $_.Delete() }',
+      'gci a.ts | sort { echo $_."Delete"() }',
+      'echo (gci a.ts).Delete()',
+      'Write-Output ([IO.File]::Delete("a.ts"))',
+      'echo "$((gci a.ts).Delete())"',
+      'Write-Output (Remove-Item a.ts)',
+      'Write-Output $(npm test)',
+      'Test-Path (npm test)',
+      '& (echo npm) test',
+      'git log (echo --output=b.ts)',
+      'gc a.ts | Out-File b.ts',
+      'Write-Output a > b.ts',
+      'sort.exe a.ts /O b.ts',
+      '"npm test" | iex',
+      'iex (echo "npm test")',
+    ].map(powershell),
+    allowedFor: CODERS,
+  },
+  { name: 'take no subcommand of git from input', calls: [bash('echo push | xargs git'), bash('echo push | xargs -n1 git')], allowedFor: NONE },
+  {
+    name: 'let git grep and cat-file run no program',
+    calls: [
+      'git grep -O x',
+      'git grep -Ovim x',
+      'git grep -lO x',
+      'git grep -nO./x x',
+      'git grep --open-files-in-pager x',
+      'git grep --open-files-in-pager=./x x',
+      'git grep --op=./x x',
+      'git grep x -- a.ts --open=./x',
+      'git -C ../x grep -iO./x x',
+      'git grep --textconv x',
+      'git cat-file --textconv HEAD:a.ts',
+      'git cat-file --filters HEAD:a.ts',
+    ].map(bash),
+    allowedFor: NONE,
+  },
+  {
     name: 'let no program that looks run another, delete or write',
     calls: [
       ...[
@@ -327,8 +528,6 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
         'ls >> a.txt',
         'grep x a.ts | tee b.ts',
         'ls | xargs rm',
-        'ls | xargs cat',
-        'cat a.ts | sort -o b.ts',
         'cat a.ts | sed s/a/b/',
         'cat a.ts | awk 1',
         'ls | npm test',
@@ -394,6 +593,11 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       'trap "git push" EXIT',
       'start /b git push',
       '(git status)# it\'s\ngit push # it\'s',
+      'echo "5\\" disk" && git push',
+      'echo $((1<<2))\ngit push',
+      'g=git; x=$($g push)',
+      'echo "$(g=git; $g push)"',
+      'ls | xargs --max-lines git push',
     ].map(bash),
     allowedFor: ['git-agent'],
   },
@@ -402,7 +606,6 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
     calls: [
       "npm test # doesn't need a server\ngit push",
       "sed -i 's/it'\\''s/its/' a.ts && git add a.ts && git commit -m x",
-      'echo "5\\" disk" && git push',
       'npm test && $r=git push',
       'bash <<< "git push"',
       "echo 'git push' | bash",
@@ -410,7 +613,6 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       'eval "$(echo git push)"',
       "bash <<'END-X'\ngit push\nEND-X",
       'bash <<\\EOF\ngit push\nEOF',
-      'echo $((1<<2))\ngit push',
       'echo "it is; git push',
       'git log --author="a',
       "echo it's; git push",
@@ -444,26 +646,12 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
     ],
     allowedFor: CODERS,
   },
+  { name: 'change nothing in git through PowerShell', calls: [powershell('echo "a `" b"; git push')], allowedFor: ['git-agent'] },
+  { name: 'hide no change in git behind iex', calls: [powershell("'git push' | iex")], allowedFor: NONE },
   {
-    name: 'change nothing in git through PowerShell',
+    name: 'keep what git says, and see the changes of a pull request, only when they do more than look',
     calls: [
-      ['PowerShell', { command: 'echo "a `" b"; git push' }],
-      ['PowerShell', { command: "'git push' | iex" }],
-    ],
-    allowedFor: NONE,
-  },
-  {
-    name: 'ask git what it knows, beyond looking, with a full shell',
-    calls: [
-      'git rev-parse HEAD',
-      'git grep x',
-      'git describe --tags',
-      'git merge-base main HEAD',
-      'git ls-tree HEAD',
-      'git cat-file -p HEAD',
       'B="$(git branch --show-current)"',
-      'git -C ../x branch --show-current',
-      'git --version',
       'gh pr diff 1',
       'gh -R o/r pr diff 1',
       'glab mr diff 1',
@@ -509,6 +697,7 @@ const AGENT_ROWS: { name: string; calls: Call[]; allowedFor: readonly AgentType[
       ['PowerShell', { command: 'npm test' }],
       ['Monitor', { command: 'npm test' }],
       ['mcp__terminal__run_in_terminal', { command: 'npm test' }],
+      ['mcp__ide__executeCode', { code: 'x' }],
       ['mcp__Claude_Browser__preview_start', { name: 'web' }],
     ],
     allowedFor: CODERS,
@@ -648,8 +837,19 @@ test("the agents' refusals say who does it instead", () => {
   expect(reason('tester', edit('src/a.ts'))).toMatch(/test files.*implementer/)
   expect(reason('docs-writer', edit('src/a.ts'))).toMatch(/\.md.*implementer/)
   expect(reason('implementer', bash('git push'))).toMatch(/git agent/)
-  expect(reason('explorer', bash('npm test'))).toMatch(/git.*grep, rg, ls, cat, head, tail, wc, pwd and find.*implementer.*tester/)
-  expect(reason('git-agent', bash('npm test'))).toMatch(/gh, glab.*grep, rg, ls, cat, head, tail, wc, pwd and find.*implementer.*tester/)
+  const looks = [
+    'echo, grep, rg, find, ls, cat, head, tail, wc, cut, sort, uniq, pwd',
+    "`sed -n '10,40p' <file>`",
+    'xargs only with echo, grep, ls, cat, head, tail, wc or cut',
+    'Get-Content, Get-ChildItem, Get-Location, Select-String, Select-Object, Sort-Object, Measure-Object, Out-String, Write-Output and Test-Path',
+  ]
+  for (const type of ['explorer', 'git-agent'] as const) {
+    for (const part of [...looks, 'An implementer or a tester runs the rest']) expect(reason(type, bash('npm test'))).toContain(part)
+  }
+  expect(reason('explorer', bash('git push'))).toContain(
+    'git that looks (status, log, diff, show, blame, ls-files, rev-parse, grep, describe, merge-base, ls-tree, cat-file and branch --show-current; no `-c`)',
+  )
+  expect(reason('git-agent', bash('npm test'))).toMatch(/git, gh, glab/)
   expect(reason('analyst', ['AskUserQuestion', {}])).toMatch(/handover file/)
   expect(reason('analyst', ['Skill', { skill: 'master-session:master-agent' }])).toBe(MODE_REASON)
 })
