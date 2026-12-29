@@ -3,6 +3,10 @@
 // In a session registered as the master it is also the guard: it blocks code
 // edits, code reading, git, and acting (not looking) with glab/gh (guard.ts).
 //
+// In a session in the master agent mode it holds that master, and the agents it
+// starts, to their own jobs instead (crew-guard.ts, crew.ts). A session is in
+// one of the two modes at a time.
+//
 // In a master session and in each of its sub-sessions, the CLI's left out, it keeps a pane open
 // that shows the group's sessions (and this session's own subagents): what
 // each is doing, the folders and files it touches now, and how far through
@@ -18,7 +22,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentWork, Me, Role } from '../types'
+import type { AgentMode, AgentWork, Me, Role } from '../types'
+import { hookCrew, letGo, memberOf, members } from './crew'
+import { agentVerdict, masterVerdict, type MasterAt } from './crew-guard'
+import { askMode, crewMode, renewCrewMode, setCrewMode, type CrewMode } from './crew-mode'
 import { addTouch, applyPlan, touchOf } from './parse'
 import {
   REGISTER_CMD,
@@ -32,7 +39,7 @@ import {
 } from './guard'
 import { drawnViews, followDiagram, forgetDetails, hookPane, isDiagramFollowed, leaveDiagram } from './pane'
 import { checksBegun, hookPublisher, roleChanged, startPublishing } from './publish'
-import { configDir, knownSiblings, readAgents, readSessions } from './sessions'
+import { configDir, findMe, knownSiblings, readAgents, readSessions } from './sessions'
 import { readSettings } from './settings'
 import { answerSubs, isInCli } from './subs'
 import { PANE, whileShown } from './watch'
@@ -283,6 +290,115 @@ async function guardFolders($: EngineInterface): Promise<Folders> {
   }
 }
 
+// ---------- master agent: the mode ----------
+
+const MODE_NAMES: Record<AgentMode, string> = { keep: 'Keep them', task: 'Per task' }
+const MODE_CHANGED: Record<AgentMode, string> = {
+  keep: 'Agents now stay and remember their work until the session ends.',
+  task: 'Each agent now does one task and is gone. Waiting agents were let go; those at work finish first.',
+}
+
+/** After the choice was saved. A waiting agent that can't be marked is still refused more work, by the mode. */
+async function modeChosen($: EngineInterface, mode: AgentMode) {
+  if (mode === 'task') await letGo($).catch(() => undefined)
+  roleChanged($)
+}
+
+async function chooseMode($: EngineInterface): Promise<AgentMode | null> {
+  const chosen = await askMode($)
+  if (chosen) await modeChosen($, chosen)
+
+  return chosen
+}
+
+/** Turns master agent on, in place of master session. How agents work stays as it was chosen, if it was. */
+async function enterCrew($: EngineInterface) {
+  if (!(await crewMode($))) await setCrewMode($, 'ask')
+  // If this fails the session is on both lists, and master agent holds.
+  await setMaster($, false).catch(() => undefined)
+  roleChanged($)
+}
+
+/** Turns master agent off. Agents at work go on within their limits; those that wait are let go. */
+async function leaveCrew($: EngineInterface) {
+  if (!(await crewMode($))) return
+  await setCrewMode($, null)
+  await letGo($).catch(() => undefined)
+  roleChanged($)
+}
+
+/** What /agent-mode answers, after it has done what it was asked. */
+async function answerAgentMode($: EngineInterface, args: string): Promise<string> {
+  const mode = await crewMode($)
+  if (!mode) return "Master agent isn't on here. Turn it on with /master-session:master-agent."
+  const word = args.trim().toLowerCase()
+  if (word === 'keep' || word === 'task') {
+    await setCrewMode($, word)
+    await modeChosen($, word)
+    return MODE_CHANGED[word]
+  }
+  if (word !== '') return 'Use /agent-mode keep or /agent-mode task.'
+  const chosen = await chooseMode($)
+  if (chosen) return MODE_CHANGED[chosen]
+
+  return mode === 'ask'
+    ? 'Nothing chosen yet. The box comes again before the next agent starts.'
+    : `Nothing changed: agents work "${MODE_NAMES[mode]}".`
+}
+
+// ---------- master agent: the guard ----------
+
+const REGISTER_REASON =
+  "Master agent: only the user turns a mode on or off. Leave the modes' skills and lists of sessions to them."
+const MESSAGE_TOOLS = new Set(['SendMessage', 'mcp__ccd_session_mgmt__send_message'])
+
+/** Why the master may not make this call, or null. Its own master is looked up only for a message to nobody else. */
+async function masterReason($: EngineInterface, tool: string, args: Record<string, unknown>): Promise<string | null> {
+  const [{ cwd, home }, all] = await Promise.all([guardFolders($), members($)])
+  const agents = all.flatMap(({ id, address }) => (address === '' ? [id] : [id, address]))
+  const at: MasterAt = { cwd, home, ownMaster: null, agents }
+  const deny = masterVerdict(tool, args, at)
+  if (deny === null || !MESSAGE_TOOLS.has(tool)) return deny
+  const { startedIn } = await findMe($, await $.clock.now())
+
+  return masterVerdict(tool, args, { ...at, ownMaster: startedIn ?? null })
+}
+
+/**
+ * Whether a call falls under master agent, and why it is refused there. The
+ * mode's agents keep their limits when it is off, so their calls always do.
+ */
+async function judgeCrew($: EngineInterface, tool: string, args: Record<string, unknown>, agentId?: string) {
+  const mode = await crewMode($).catch(() => null)
+  // With the mode off, agents are looked up only where it has been on.
+  const isLookedUp = agentId !== undefined && (mode !== null || (await members($)).length > 0)
+  const agent = isLookedUp ? await memberOf($, agentId) : null
+  if (!mode && !agent) return { isCrew: false, deny: null }
+  if (SHELL_TOOLS.has(tool) && String(args.command).trim() === REGISTER_CMD) return { isCrew: true, deny: REGISTER_REASON }
+  if (agentId === undefined) return { isCrew: true, deny: await masterReason($, tool, args) }
+  // Another type of agent, such as one that was at work already when the mode was turned on.
+  if (!agent) return { isCrew: true, deny: null }
+  const { cwd, home } = await guardFolders($)
+  const { folder, report } = agent.member ?? { folder: cwd, report: '' }
+
+  return { isCrew: true, deny: agentVerdict(agent.type, tool, args, { cwd, home, folder, report }) }
+}
+
+// ---------- the notes to the model ----------
+
+const MODE_NOTES: Record<CrewMode, string> = {
+  keep: 'kept until the session ends',
+  task: 'one task each',
+  ask: 'not chosen yet',
+}
+const crewNote = (mode: CrewMode) =>
+  [
+    '# Master agent',
+    'This session is in master agent mode. Follow the master-agent skill: load it with the Skill tool now',
+    'if it is not loaded yet. You plan, hand out work and answer the user; you open and edit only .md files',
+    `and run no command. Agents in this session: ${MODE_NOTES[mode]}.`,
+  ].join('\n')
+
 const MASTER_NOTE = [
   '# Master session',
   'This session is registered as the master session. Follow the master-session skill: load it',
@@ -313,6 +429,12 @@ export const register: Register = on => {
         immediate: true,
       })
     }
+    await $.command.register({
+      name: 'agent-mode',
+      description: 'In master agent, choose how agents work: keep them until the session ends, or one task each',
+      argumentHint: '[keep | task]',
+      immediate: true,
+    })
     startPublishing($, (now, check) => void roleChecked($, now, check).catch(() => undefined))
     // After a reload, a pane that stayed open.
     followPane($)
@@ -351,16 +473,71 @@ export const register: Register = on => {
             : 'Could not update ~/.claude/master-sessions.txt, so this session is still the master.',
         }
       }
-      await setMaster($, true).catch(() => undefined)
+      // Asked first: without master agent nothing is waited for once the session is the master.
+      const wasCrew = (await crewMode($).catch(() => null)) !== null
+      await setMaster($, true)
+        .then(() => (wasCrew ? leaveCrew($) : undefined))
+        .catch(() => undefined)
 
       return next(e)
     })
   }
 
+  // Master agent's command turns that mode on, asks how agents work and runs its
+  // skill; with `off` it turns the mode off and runs nothing. It has the two
+  // names that the command above has, for the same reason.
+  for (const command of ['master-session:master-agent', 'master-agent']) {
+    on('command.run', { command }, async ($, e, next) => {
+      if (/^off\b/i.test(e.args.trim())) {
+        const isOff = await leaveCrew($).then(
+          () => true,
+          () => false,
+        )
+        return {
+          text: isOff
+            ? 'Master agent is off here. Agents still at work finish their task within their limits.'
+            : 'Could not update ~/.claude/master-agents.txt, so master agent is still on.',
+        }
+      }
+      const isOn = await enterCrew($).then(
+        () => true,
+        () => false,
+      )
+      // Without the mode nothing would hold the skill's master to its job.
+      if (!isOn) return { text: 'Could not update ~/.claude/master-agents.txt, so master agent is not on here.' }
+      // Without an answer the box comes again before the first agent.
+      await chooseMode($).catch(() => undefined)
+
+      return next(e)
+    })
+  }
+
+  // For the person: the model reads how agents work in its note.
+  on('command.run', { command: 'agent-mode' }, async ($, e) => ({
+    text: await answerAgentMode($, e.args).catch(
+      () => 'Could not update ~/.claude/master-agents.txt, so nothing changed.',
+    ),
+  }))
+
   // A registered master is told to follow the skill (the skill triggers only
-  // there); a sub-session is asked to keep the task list the master reads.
+  // there); a sub-session is asked to keep the task list the master reads. On
+  // both modes' lists master agent holds, so only its note is added.
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
+    const mode = await crewMode($).catch(() => null)
+    if (mode) {
+      await renewCrewMode($).catch(() => undefined)
+      const { role } = await read($, me)
+      return {
+        sections: [
+          ...composed.sections,
+          { id: 'master-session:agents', text: crewNote(mode), scope: 'session' },
+          ...(role === 'sub'
+            ? [{ id: 'master-session:sub-session', text: SUB_SESSION_NOTE, scope: 'session' } as const]
+            : []),
+        ],
+      }
+    }
     if (await isRegistered($).catch(() => false)) {
       await renewIfStale($).catch(() => undefined)
       return {
@@ -382,16 +559,19 @@ export const register: Register = on => {
   // command unregisters it (the model's Skill call with `off`, and shell commands
   // touching the registry, settings or plugins, are refused). In a registered
   // master, calls that touch code are refused. It fails open: an error here never
-  // blocks a tool call.
+  // blocks a tool call. Master agent's rules come first, and what falls under them
+  // is none of master session's: its guard would stop an implementer.
   on('tool.call', async ($, e, next) => {
     const args = e as unknown as Record<string, unknown>
+    const crew = await judgeCrew($, e.tool, args, e.agentId).catch(() => ({ isCrew: false, deny: null }))
+    if (crew.deny !== null) return { deny: crew.deny }
     try {
       const command = SHELL_TOOLS.has(e.tool) && typeof args.command === 'string' ? args.command.trim() : ''
       if (command === REGISTER_CMD) {
         await setMaster($, true)
         return next(e)
       }
-      if (await isRegistered($)) {
+      if (!crew.isCrew && (await isRegistered($))) {
         const folders = await guardFolders($)
         // Grep searches a file named outright whatever its glob says, so ask the disk what the path is.
         let pathKind: 'file' | 'dir' | undefined
@@ -434,6 +614,9 @@ export const register: Register = on => {
   // This session's status file. Its tool.call hook stands beneath the guard
   // above, so a call the guard refuses is never counted.
   hookPublisher(on)
+
+  // Master agent's agents, from brief to handover file. Beneath the guard as well.
+  hookCrew(on)
 
   hookPane(on)
 }
