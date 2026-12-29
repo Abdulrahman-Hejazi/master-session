@@ -24,7 +24,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentMode, AgentWork, Me, Role } from '../types'
 import { hookCrew, letGo, memberOf, members } from './crew'
-import { agentVerdict, masterVerdict, type MasterAt } from './crew-guard'
+import { MODE_REASON, agentVerdict, masterVerdict, type MasterAt } from './crew-guard'
 import { askMode, crewMode, renewCrewMode, setCrewMode, type CrewMode } from './crew-mode'
 import { addTouch, applyPlan, touchOf } from './parse'
 import {
@@ -298,6 +298,8 @@ const MODE_CHANGED: Record<AgentMode, string> = {
   task: 'Each agent now does one task and is gone. Waiting agents were let go; those at work finish first.',
 }
 
+const CREW_STILL_ON = 'Could not update ~/.claude/master-agents.txt, so master agent is still on.'
+
 /** After the choice was saved. A waiting agent that can't be marked is still refused more work, by the mode. */
 async function modeChosen($: EngineInterface, mode: AgentMode) {
   if (mode === 'task') await letGo($).catch(() => undefined)
@@ -348,8 +350,6 @@ async function answerAgentMode($: EngineInterface, args: string): Promise<string
 
 // ---------- master agent: the guard ----------
 
-const REGISTER_REASON =
-  "Master agent: only the user turns a mode on or off. Leave the modes' skills and lists of sessions to them."
 const MESSAGE_TOOLS = new Set(['SendMessage', 'mcp__ccd_session_mgmt__send_message'])
 
 /** Why the master may not make this call, or null. Its own master is looked up only for a message to nobody else. */
@@ -374,7 +374,7 @@ async function judgeCrew($: EngineInterface, tool: string, args: Record<string, 
   const isLookedUp = agentId !== undefined && (mode !== null || (await members($)).length > 0)
   const agent = isLookedUp ? await memberOf($, agentId) : null
   if (!mode && !agent) return { isCrew: false, deny: null }
-  if (SHELL_TOOLS.has(tool) && String(args.command).trim() === REGISTER_CMD) return { isCrew: true, deny: REGISTER_REASON }
+  if (SHELL_TOOLS.has(tool) && String(args.command).trim() === REGISTER_CMD) return { isCrew: true, deny: MODE_REASON }
   if (agentId === undefined) return { isCrew: true, deny: await masterReason($, tool, args) }
   // Another type of agent, such as one that was at work already when the mode was turned on.
   if (!agent) return { isCrew: true, deny: null }
@@ -473,11 +473,15 @@ export const register: Register = on => {
             : 'Could not update ~/.claude/master-sessions.txt, so this session is still the master.',
         }
       }
-      // Asked first: without master agent nothing is waited for once the session is the master.
-      const wasCrew = (await crewMode($).catch(() => null)) !== null
-      await setMaster($, true)
-        .then(() => (wasCrew ? leaveCrew($) : undefined))
-        .catch(() => undefined)
+      // Left first, so that the session is never on both lists.
+      if (await crewMode($).catch(() => null)) {
+        const isLeft = await leaveCrew($).then(
+          () => true,
+          () => false,
+        )
+        if (!isLeft) return { text: CREW_STILL_ON }
+      }
+      await setMaster($, true).catch(() => undefined)
 
       return next(e)
     })
@@ -496,7 +500,7 @@ export const register: Register = on => {
         return {
           text: isOff
             ? 'Master agent is off here. Agents still at work finish their task within their limits.'
-            : 'Could not update ~/.claude/master-agents.txt, so master agent is still on.',
+            : CREW_STILL_ON,
         }
       }
       const isOn = await enterCrew($).then(
@@ -512,7 +516,7 @@ export const register: Register = on => {
     })
   }
 
-  // For the person: the model reads how agents work in its note.
+  // Unlike /subs, its answer is for the model as well: it hands out work by it.
   on('command.run', { command: 'agent-mode' }, async ($, e) => ({
     text: await answerAgentMode($, e.args).catch(
       () => 'Could not update ~/.claude/master-agents.txt, so nothing changed.',

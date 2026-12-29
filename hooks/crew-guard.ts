@@ -57,7 +57,7 @@ const MASTER_AGENTS =
   `Master agent: the master starts only its own types, without \`isolation\`: the brief names their folder. Use one of ${TYPES.map(type => `master-session:${type}`).join(', ')}.`
 const MASTER_SESSIONS =
   'Master agent: the master writes only to its agents and its own master, and starts no sessions or worktrees. Give the work to one of its agents.'
-const MODE_REASON = "Master agent: only the user turns a mode on or off. Leave the modes' skills and lists of sessions to them."
+export const MODE_REASON = "Master agent: only the user turns a mode on or off. Leave the modes' skills and lists of sessions to them."
 const CODE_HOST = "Master agent: a code host's connector is for the git agent only. Leave this to the git agent."
 
 const AGENT_STARTS =

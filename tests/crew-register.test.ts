@@ -234,6 +234,17 @@ for (const command of ['master-session:master-session', 'master-session']) {
   })
 }
 
+test('master session does not take its place when the list cannot be written', async ($, on) => {
+  const at = await opened($, on, { crew: line('keep'), locked: 'write' })
+  expect(await run($, 'master-session:master-session')).toBe(
+    'Could not update ~/.claude/master-agents.txt, so master agent is still on.',
+  )
+
+  expect(at.order).not.toContain('skill')
+  expect(at.disk.has(REGISTRY)).toBe(false)
+  expect((await compose($)).map(section => section.id)).toEqual(['master-session:agents'])
+})
+
 // ---------- /agent-mode ----------
 
 const KEEP_SAID = 'Agents now stay and remember their work until the session ends.'
