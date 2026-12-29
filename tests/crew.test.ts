@@ -10,7 +10,8 @@ import { HOUR, fakeDisk, slashes, type On } from './world'
 const TOPIC = 'docs/master-agent/2026-12-29-refund-bug'
 const GONE = 'Master agent: this agent is gone. Start a new one and name the files it should read.'
 const NOT_CHOSEN =
-  "Master agent: the user hasn't chosen how agents work yet, so no agent starts. The box comes again with the next one."
+  "Master agent: the user hasn't chosen how agents work yet, so no agent starts. The box comes again with the next one. " +
+  'If no box can be shown here, the user types /agent-mode keep or /agent-mode task.'
 
 /** A brief in the form the master is given. */
 const brief = (report: string, folder = '.') =>

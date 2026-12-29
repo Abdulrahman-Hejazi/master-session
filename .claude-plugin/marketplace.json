@@ -3,13 +3,13 @@
   "name": "master-session",
   "owner": { "name": "Abdulrahman Hejazi" },
   "metadata": {
-    "description": "A master Claude Code session that plans and routes work to per-service sub-sessions, with a guard and a live group pane"
+    "description": "Two modes for a master Claude Code session that plans and keeps off the code: master session hands work to sub-sessions, one per service, and master agent hands it to specialized agents in one session"
   },
   "plugins": [
     {
       "name": "master-session",
       "source": "./",
-      "description": "Guard that keeps the master session off the code, a pane with a live diagram of each sub-session's work and progress, /subs (also on mobile), and the master's skill",
+      "description": "Two modes for a master that plans and keeps off the code: master session hands work to sub-sessions, one per service, and master agent hands it to specialized agents in one session. With a guard, a live diagram and /subs (also on mobile).",
       "category": "productivity"
     }
   ]

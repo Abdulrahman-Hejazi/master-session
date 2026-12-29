@@ -9,7 +9,8 @@ export const OTHER_AGENT = `Master agent: only its own types of agents start her
 export const INSIDE_AGENT = 'Master agent: agents start no agents of their own. The master starts them.'
 export const TEAMMATE = "Master agent: a teammate can't be followed to its handover file. Start this agent without a `name`."
 export const NOT_CHOSEN =
-  "Master agent: the user hasn't chosen how agents work yet, so no agent starts. The box comes again with the next one."
+  "Master agent: the user hasn't chosen how agents work yet, so no agent starts. The box comes again with the next one. " +
+  'If no box can be shown here, the user types /agent-mode keep or /agent-mode task.'
 export const GONE = 'Master agent: this agent is gone. Start a new one and name the files it should read.'
 
 export const askingReason = (again: 'Start this one' | 'Send this') =>

@@ -325,7 +325,16 @@ work finish first.
 
 - Every agent also writes its own handover file, and no other agent's.
 - In the shell, the agents that only look (`explorer`, `analyst`, `planner`, `reviewer` and
-  `docs-writer`) may run git that looks and `grep`, `find`, `ls`, `cat`, `head`, `tail` and `wc`.
+  `docs-writer`) may run what looks, also in a pipe, but with no output to a file and no option that
+  writes, deletes or runs something:
+  - git: `status`, `log`, `diff`, `show`, `blame`, `ls-files`, `rev-parse`, `grep`, `describe`,
+    `merge-base`, `ls-tree`, `cat-file` and `branch --show-current`
+  - `cd`, `echo`, `grep`, `rg`, `find`, `ls`, `cat`, `head`, `tail`, `wc`, `cut`, `sort`, `uniq`, `pwd`,
+    `sed -n` with the lines to print, and `xargs` with `echo`, `grep`, `ls`, `cat`, `head`, `tail`,
+    `wc` or `cut`
+  - in PowerShell also `Get-Content`, `Get-ChildItem`, `Get-Location`, `Select-String`,
+    `Select-Object`, `Sort-Object`, `Measure-Object`, `Out-String`, `Write-Output` and `Test-Path`
+- `git-agent` may run the same programs beside `git`, `gh` and `glab`.
 - `implementer` and `tester` may run anything but git changes.
 - Changing git, a pull request or anything on a code host is for the git agent alone, and so is a
   connector to a code host such as GitHub or GitLab.
