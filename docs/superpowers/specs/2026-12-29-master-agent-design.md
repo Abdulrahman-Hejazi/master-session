@@ -116,6 +116,8 @@ the middle of its diagram, with its own master as one more circle, and still rep
 - **Each agent edits only its own handover files.** That holds for the implementer and the docs writer too,
   whatever else they may change, and for the master: it edits `00-plan.md` and only reads the others.
 - "Git that only looks": `status`, `log`, `diff`, `show`, `blame`, `ls-files`, with no output to a file.
+- The types with that shell, and the git agent, may also run programs that only look: `grep`, `rg`, `find`, `ls`,
+  `cat`, `head`, `tail`, `wc`. On macOS and Linux, Claude Code has no search tools of its own beside the shell.
 - **Where they work:** each brief names one repository or folder, which must be the folder the master was
   started in, one below it, or one the user named. The agent reads that repository's `CLAUDE.md`. Claude
   Code's own permission questions still apply to other folders; the plugin adds no second check there.
