@@ -1,7 +1,14 @@
 # master-session
 
-Run one **master** Claude Code session that plans and routes work, and one **sub-session** per
-service that does it. This repository holds both halves:
+A **master** Claude Code session plans the work and hands it out, and keeps off the code. There are
+two modes, and a session is in one at a time:
+
+- **Master session**, for long-lasting work spread over services: the master routes each piece of
+  work to a **sub-session**, one per service.
+- [**Master agent**](#master-agent), for one piece of work done within one session: the master hands
+  it to specialized agents.
+
+This repository holds the plugin and a skill for each mode. For master session:
 
 - **The plugin**: a guard that keeps the master hands-off the code, a side pane with a live
   diagram of what every session in the group is doing, and `/subs` to check the group as text,
@@ -10,8 +17,8 @@ service that does it. This repository holds both halves:
   rules: plan in `docs/*.md`, route each request to the session that owns the repo, ask when
   unsure.
 
-Needs the Claude desktop app (its Code tab): routing uses the app's session tools, which a
-terminal session doesn't have.
+Master session needs the Claude desktop app (its Code tab): routing uses the app's session tools,
+which a terminal session doesn't have. Master agent works in a terminal too.
 
 > **Tested on Windows only.** The guard's folder rules include macOS paths, but it hasn't been
 > run on macOS or Linux yet. If something doesn't work for you, on any system, please
@@ -37,18 +44,20 @@ command is then `/master-session:master-session`.
 
 **By hand.** Clone the repository, point Claude Code at it as a local marketplace, and install
 from there (`/plugin marketplace add <path to the clone>`, then the same install line). If you
-only want the skill's rules without the plugin, copy `skills/master-session/SKILL.md` to
+only want master session's rules without the plugin, copy `skills/master-session/SKILL.md` to
 `~/.claude/skills/master-session/SKILL.md`; its command is then `/master-session`. Without the
-plugin there is no guard, pane or registration, so keep both if you can.
+plugin there is no guard, pane or registration, so keep both if you can. Master agent needs the
+plugin.
 
 **Start.** In the session you want as the master, run the skill's command. Add `off` to hand the
-role back (`/master-session:master-session off`).
+role back (`/master-session:master-session off`). For the other mode, see
+[Master agent](#master-agent).
 
 ## Git rules
 
-The plugin brings no git rules. A sub-session follows your own `CLAUDE.md`
-(`~/.claude/CLAUDE.md`, for every project) or a project's `CLAUDE.md`, for that one. Without any,
-Claude Code's defaults apply: it commits or pushes only when you ask.
+The plugin brings no git rules. A sub-session, or master agent's git agent, follows your own
+`CLAUDE.md` (`~/.claude/CLAUDE.md`, for every project) or a project's `CLAUDE.md`, for that one.
+Without any, Claude Code's defaults apply: it commits or pushes only when you ask.
 
 To set rules, write them there. For example:
 
@@ -61,6 +70,8 @@ To set rules, write them there. For example:
 
 ## The guard
 
+This is master session's guard. Master agent has [limits of its own](#master-agent).
+
 The guard is a guardrail, not a sandbox. It catches the ways a well-meaning model usually reaches
 for code (an edit, a read, `git`, a `gh pr merge`) and sends it back to route the work instead.
 A model set on getting around it can, so the skill's rules are what really keep the master off
@@ -72,7 +83,7 @@ lasts 30 days and renews while the session is in use. Only the user hands the ro
 `/master-session:master-session off`. In the master, the model's own Skill call with `off` is
 refused, and so are shell commands that mention the registry file, Claude's `settings.json`
 files, the plugins folder, or `plugin disable`/`uninstall`. Sub-sessions and every other session
-are never touched. In the master:
+are not checked by it. In the master:
 
 | Allowed | Blocked |
 | --- | --- |
@@ -270,6 +281,115 @@ to the model's context. (Claude Code's own `/status` can't carry it: the desktop
   ```
 - `/master-session:master-session` (or `/master-session` for a hand-copied skill), with `off`
   to undo: register or unregister this session as the master and load its rules.
+- Master agent has two commands of its own, [below](#master-agent).
+
+## Master agent
+
+One session, one piece of work. The master plans, hands out the work and answers you. Eight types of
+agents inside the same session do the work, and each hands it over in a Markdown file. For work that
+should outlive the session, use master session.
+
+### Commands
+
+- `/master-session:master-agent` turns the mode on in this session, in place of master session if
+  that was on. With `off` it turns the mode off: agents still at work finish their task, within
+  their limits. Like master session it stays on through a `/clear` and lapses after 30 days without
+  use.
+- `/agent-mode keep` or `/agent-mode task` changes how agents work. `/agent-mode` alone asks you
+  again.
+
+Only you turn the mode on or off, or change how agents work.
+
+Each time you turn it on, a box asks how agents should work:
+
+- **Keep them**: each agent stays and remembers its work until the session ends. Related work goes
+  back to it, until its memory is 70% full.
+- **Per task**: each agent does one task, writes its file and is gone.
+
+The reviewer always starts fresh. No agent starts before you choose. If you close the box, it comes
+again when the next agent is about to start. Switching to per task lets waiting agents go; agents at
+work finish first.
+
+### The agents
+
+| Type | What it's for | What it may change | Model |
+| --- | --- | --- | --- |
+| `explorer` | finds where things are in the code | nothing | Haiku |
+| `analyst` | causes, impact and options | nothing | Opus |
+| `planner` | the detailed steps of large work | nothing | Opus |
+| `implementer` | writes code, fixes bugs, builds | any project file | Opus |
+| `tester` | writes and runs tests | test files | Opus |
+| `reviewer` | checks finished work | nothing | Opus |
+| `docs-writer` | READMEs, guides, release notes | `.md` and `.txt` files | Sonnet |
+| `git-agent` | branches, commits, pushes, pull requests | git | Sonnet |
+
+- Every agent also writes its own handover file, and no other agent's.
+- In the shell, the agents that only look (`explorer`, `analyst`, `planner`, `reviewer` and
+  `docs-writer`) may run git that looks and `grep`, `find`, `ls`, `cat`, `head`, `tail` and `wc`.
+- `implementer` and `tester` may run anything but git changes.
+- Changing git, a pull request or anything on a code host is for the git agent alone, and so is a
+  connector to a code host such as GitHub or GitLab.
+- In other connectors, such as a ticket tool, agents may look. They are told to change something
+  there only after your yes.
+- The master reads, searches and edits only `.md` files and runs no command. It starts no other type
+  of agent and no sub-session.
+
+The types are offered only in a session in this mode.
+
+### Handover files
+
+Each request gets a folder, in the folder you started the master in:
+
+```
+docs/master-agent/2026-12-29-refund-bug/
+  00-plan.md          the master's: your request, the order, the status, what you decided
+  01-explorer.md      one file for each task
+  02-implementer.md
+```
+
+A file says what was asked, what was done or found, the proof, open questions and what comes next. A
+brief without a handover file is refused. An agent that ends without its file is reminded twice;
+after that it may end, and the master is told the file is missing.
+
+### How a request goes
+
+1. The master writes the plan and picks which types take part, and in what order. A typo needs only
+   an implementer; an unclear bug may need five types.
+2. Small work starts at once. For large work (several services, many files or an open choice) you
+   approve the plan in a box before any code changes.
+3. Agents work, side by side where their files don't overlap. What a reviewer finds goes back at
+   most twice; after that you decide.
+4. The master answers in a few lines, with the folder.
+
+Your order wins: say "tests first" or "skip the reviewer" at any time. Questions to you come as
+boxes to click. Your [git rules](#git-rules) hold here too.
+
+### Seeing the agents
+
+In the desktop app the pane opens with the master in the middle and its agents around it. Each
+circle shows the agent's type, and the task below it. A dot goes out with each brief and comes back
+with each report. A click shows the agent's task list, files, context use and latest handover file;
+there is no **Open session**, as an agent has no session. An agent that gets no more work leaves a
+minute after it finishes.
+
+`/subs` lists the agents, in a terminal and on your phone too, as `implementer: refunds`.
+`/subs refunds` gives one agent's details. `/subs off` and `on` work as above.
+
+A sub-session may turn master agent on for its own service. Its master is then one more circle, and
+it still reports to it.
+
+### Limits
+
+- Agents live in the session. Closing it stops the running ones; files already written stay.
+- You talk to agents through the master.
+- The guard is a guardrail, not a sandbox. `implementer` and `tester` have a shell, so a shell
+  command can write a file the edit tools would refuse. The git agent's git can run programs too,
+  through hooks or `rebase --exec`.
+- If the guard itself fails, it lets the call through rather than locking the session.
+- Approving large work and following your git rules rest on the agents' instructions; the plugin
+  doesn't check them.
+
+The plugin keeps the list of master agent sessions in `~/.claude/master-agents.txt`.
 
 ## What it reads, writes and changes
 
@@ -296,14 +416,18 @@ resume.
   `~/Library/Application Support/Claude` on macOS, to group a session's conversations, name them
   and skip archived ones
 - the status files described below, and the plugin's own settings
-- the registry file, `~/.claude/master-sessions.txt`
+- the registry file, `~/.claude/master-sessions.txt`, and master agent's list,
+  `~/.claude/master-agents.txt`
+- in master agent: whether a brief's folder and handover file exist, what a handover file holds, to
+  see that it was written, and the list of the session's agents
 - what happens in the session it runs in, as Claude Code reports it: turns starting and ending,
   waiting for you, how full the context is, its subagents, the files and task lists that tool calls
   name, and messages to and from other sessions. The text of prompts and messages is looked at, as
   they come in, only for whether another session sent it, which one, and how many messages it
   holds. That text is not kept
-- for the guard: each shell command, to see whether it is the register command, and in a registered
-  master every tool call, to check it against the guard's rules. These checks keep nothing
+- for the guard: each shell command, to see whether it is the register command, and every tool call
+  in a registered master, or in master agent and by its agents, to check it against the rules. These
+  checks keep nothing
 - environment variables that locate those folders (`CLAUDE_CONFIG_DIR`, `USERPROFILE`, `HOME`,
   `LOCALAPPDATA`, `TEMP`, `TMP`, `TMPDIR`)
 - in a master only: whether a path the Grep tool is about to search is a file or a folder
@@ -322,14 +446,16 @@ resume.
   when it starts, in its first turns, after a `/clear` or a resume, and when it registers or starts
   another session. A sub-session whose master isn't found yet looks again every 30 seconds,
   except while the pane is off
-- in every session, for the guard: the registry file on each tool call and each time the system
-  prompt is put together. If a master is registered and the app doesn't list this conversation, the
-  app's records too, at most every 30 seconds
+- in every session, for the guard: the registry file and master agent's list on each tool call and
+  each time the system prompt is put together. If a master is registered and the app doesn't list
+  this conversation, the app's records too, at most every 30 seconds
 
 **Writes:**
 
 - **The registry**, `~/.claude/master-sessions.txt`: the list of master sessions, changed only when
   you register a session or hand the role back (and to renew an entry's date while it is in use).
+- **Master agent's list**, `~/.claude/master-agents.txt`: the sessions in that mode and how their
+  agents work, changed when you turn the mode on or off or choose (and to renew an entry's date).
 - **Status files**, in `~/.claude/master-session-live/` (or under `CLAUDE_CONFIG_DIR`): one for
   each master and sub-session, for the panes and `/subs` of the group to read. A session outside
   any group writes none.
@@ -354,13 +480,16 @@ resume.
 
 **Changes in a session:**
 
-- in a registered master, it refuses tool calls the guard blocks (see [The guard](#the-guard));
-  every other session's tool calls pass untouched
-- it adds a short section to the system prompt: in a master, a reminder of the skill; in a
-  sub-session, a note to keep its task list current
-- it opens the pane in a master and in a sub-session, unless the pane is off, and closes it when
-  you turn it off
-- it adds the `/subs` and `/sub-sessions` commands
+- in a registered master, it refuses tool calls the guard blocks (see [The guard](#the-guard)); in
+  master agent, what the master and each agent may not do (see [Master agent](#master-agent)); every
+  other session's tool calls pass untouched
+- in master agent, it asks you how agents work, starts them in the background with full paths in
+  their briefs, and holds one back from ending until its handover file is written
+- it adds a short section to the system prompt: in a master of either mode, a reminder of the
+  skill; in a sub-session, a note to keep its task list current
+- it opens the pane in a master of either mode and in a sub-session, unless the pane is off, and
+  closes it when you turn it off
+- it adds the `/subs`, `/sub-sessions` and `/agent-mode` commands
 
 It does not change your Claude Code settings, permissions or other plugins.
 

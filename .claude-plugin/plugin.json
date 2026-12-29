@@ -1,7 +1,7 @@
 {
   "name": "master-session",
   "version": "0.5.1",
-  "description": "One master Claude Code session plans and routes, sub-sessions do the work: a guard that keeps the master off the code, a live diagram of each session's work and progress, /subs, and the master's skill",
+  "description": "Two modes for a master that plans and keeps off the code: master session hands work to sub-sessions, one per service, and master agent hands it to specialized agents in one session. With a guard, a live diagram and /subs.",
   "author": { "name": "Abdulrahman Hejazi" },
   "license": "MIT",
   "types": "./types/index.d.ts"
