@@ -69,12 +69,32 @@ The sub-sessions own their repos completely, including their code. Docs inside a
 ## 2. Every plan lives in an md file under docs/
 
 Context in chat dies with compaction or a restart; a file doesn't.
-- Write the plan to `docs/plans/<yyyy-mm-dd>-<topic>.md` *before* acting on it, and give the
-  user the path.
-- First line under the title: `Status: DRAFT` → `APPROVED <date>` → `DONE` / `ABANDONED`.
-  Update it when it changes. The approval is recorded in the file, not only in chat.
-- Investigations and reviews go in `docs/<topic>/` with a `README.md`.
-- Update the existing file when a plan changes; don't fork near-duplicates.
+Each project has its own folder in your `docs/`, and in it each plan, feature or task has one:
+
+```
+docs/
+  billing-api/          the project, named as its repo folder
+    refunds/            the plan, feature or task
+      plan.md
+      README.md         an investigation or review, when there is one
+  shared/               work that spans several projects
+    checkout-change/
+      plan.md
+```
+
+- Write the plan to `docs/<project>/<name>/plan.md` *before* acting on it, and give the user the
+  path. `<name>` is short, in lower case with hyphens: `refunds`, not `plan-1` or a date.
+- Work for several projects gets one plan, in `docs/shared/<name>/`. Put no copies of it in the
+  projects' folders.
+- First line under the title: `Status: DRAFT <date>` → `APPROVED <date>` → `DONE <date>` /
+  `ABANDONED <date>`. Update it when it changes. The approval is recorded in the file, not only in
+  chat.
+- Investigations and reviews go in the same folder as the work they are about, as `README.md`, with
+  any further files beside it.
+- Look in the project's folder before you make a new one. The same work goes on in its folder: update
+  the file there, don't fork near-duplicates. Other work whose name is taken gets a more exact name.
+- Plans from before this layout (`docs/plans/…`) stay where they are, and are updated there. Move
+  them only when the user asks.
 
 **Git rules are the user's.** This skill brings none. A sub-session follows the user's `CLAUDE.md`
 and the project's, and asks the user itself when a rule says to ask. In a brief, pass on what the
@@ -140,7 +160,7 @@ session's name and link.
 
 **Large or ambiguous → plan file and approval first.** That covers building something,
 multi-step code changes, cross-service work, and open design questions.
-1. Write `docs/plans/sessions/<yyyy-mm-dd>-<session-name>.md`: goal, repo/folder, branch
+1. Write `docs/<project>/<name>/plan.md` (section 2): goal, repo/folder, branch
    policy, scope (in/out), what done looks like, the docs it should read first, and what the user
    said about git (section 2).
 2. Show the user the path and a short summary. Wait for an explicit yes.

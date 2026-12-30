@@ -14,8 +14,8 @@ This repository holds the plugin and a skill for each mode. For master session:
   diagram of what every session in the group is doing, and `/subs` to check the group as text,
   from the mobile app too.
 - **The skill** (`skills/master-session/SKILL.md`, installed with the plugin): the master's
-  rules: plan in `docs/*.md`, route each request to the session that owns the repo, ask when
-  unsure.
+  rules: plan in `docs/<project>/<plan, feature or task>/`, route each request to the session that
+  owns the repo, ask when unsure.
 
 Master session needs the Claude desktop app (its Code tab): routing uses the app's session tools,
 which a terminal session doesn't have. Master agent works in a terminal too.
