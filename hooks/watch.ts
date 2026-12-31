@@ -20,7 +20,7 @@ export const PANE = 'sub-sessions'
 
 /** How often a pane is looked at, and while it is shown, its group's files. */
 const CHECK_MS = 500
-/** How often the app's records and the transcripts are read: archiving, renaming, sessions without a file. */
+/** How often the app's records and the transcripts are read: archiving, deleting, renaming, sessions without a file. */
 const RECORDS_MS = 30_000
 /** A file that cannot be read whole is tried at this many checks: then it is not one being written. */
 const MAX_TRIES = 20
@@ -91,7 +91,8 @@ type Records = {
   self: Self
   /** By conversation id and by app id. */
   titles: Map<string, string>
-  archived: Set<string>
+  /** The archived and the deleted ones, whose status files stay behind. */
+  hidden: Set<string>
   unpublished: Seen[]
   started: Started[]
 }
@@ -146,17 +147,17 @@ async function readRecords($: EngineInterface, now: number, published: LiveStatu
   }
 }
 
-function namesIn(app: AppSessions): Pick<Records, 'titles' | 'archived'> {
+function namesIn(app: AppSessions): Pick<Records, 'titles' | 'hidden'> {
   const titles = new Map<string, string>()
-  const archived = new Set<string>()
+  const hidden = new Set(app.deleted)
   for (const [id, { appId, title }] of app.nameOf) {
     for (const key of [id, appId]) {
       titles.set(key, title)
-      if (app.archived.has(id)) archived.add(key)
+      if (app.archived.has(id)) hidden.add(key)
     }
   }
 
-  return { titles, archived }
+  return { titles, hidden }
 }
 
 // ---------- who is in the group ----------
@@ -224,7 +225,7 @@ function groupOf(reader: Reader, ownId: string, now: number, max: number): Omit<
   if (me === undefined || me.role === 'none') return { me: { role: 'none', groups: [] }, center: null, others: [] }
 
   const isListed = ({ status }: Seen) =>
-    !records?.archived.has(status.id) && !records?.archived.has(status.appId)
+    !records?.hidden.has(status.id) && !records?.hidden.has(status.appId)
   const around = all.filter(one => one !== own && isListed(one) && inGroup(me, one.status))
   if (own && isListed(own)) around.push(own)
   const masters = around.filter(one => one !== own && isAbove(me, one, all, records)).sort(newestFirst)

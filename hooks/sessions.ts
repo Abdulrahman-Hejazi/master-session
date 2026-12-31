@@ -94,6 +94,8 @@ export type AppSessions = {
   siblingsOf: Map<string, string[]>
   /** Conversations of archived app sessions. */
   archived: Set<string>
+  /** Deleted app sessions, by app id and by conversation id: the app marks each. */
+  deleted: Set<string>
   /** Conversation id → its app session's own id (`local_…`) and title. */
   nameOf: Map<string, { appId: string; title: string }>
 }
@@ -101,6 +103,7 @@ const noAppSessions = (): AppSessions => ({
   currentOf: new Map(),
   siblingsOf: new Map(),
   archived: new Set(),
+  deleted: new Set(),
   nameOf: new Map(),
 })
 /** The last answer of appSessions, for the guard's registry check, and when it came. */
@@ -145,12 +148,16 @@ async function sessionRecordDirs($: EngineInterface): Promise<string[]> {
  * session (`local_…`) but starts a new conversation with a new id, so one app
  * session can own many transcripts; the record lists them all. Archived
  * sessions are flagged in the record and listed in `archived-sessions.idx`.
+ * Of a deleted one the record is gone, and `deleted_<id>` files name its ids:
+ * its own without the `local_`, and its conversation's.
  */
 export async function appSessions($: EngineInterface): Promise<AppSessions> {
   const app = noAppSessions()
   for (const dir of await sessionRecordDirs($)) {
     const archivedIds = new Set(archivedIn(await $.fs.read(`${dir}/archived-sessions.idx`).catch(() => '')))
     for (const entry of await $.fs.list(dir).catch(() => [])) {
+      const [, deletedId] = /^deleted_([\w-]+)$/.exec(entry.name) ?? []
+      if (deletedId !== undefined) app.deleted.add(deletedId).add(`local_${deletedId}`)
       if (entry.kind !== 'file' || !/^local_[\w-]+\.json$/.test(entry.name)) continue
       const path = `${dir}/${entry.name}`
       let kept = records.get(path)
@@ -171,6 +178,8 @@ export async function appSessions($: EngineInterface): Promise<AppSessions> {
       }
     }
   }
+  // One the app lists is there, whatever mark is left of it.
+  for (const [id, { appId }] of app.nameOf) for (const key of [id, appId]) app.deleted.delete(key)
   lastApp = app
   lastAppAt = await $.clock.now()
 
@@ -493,10 +502,10 @@ export async function findMe($: EngineInterface, now: number): Promise<Self & { 
 async function viewsOf($: EngineInterface, around: Around, members: Member[], now: number) {
   const { app, byId, siblings } = around
   // One row per app session, shown by its current conversation (or its newest
-  // one on disk). Archived sessions still link a group above, but aren't listed.
+  // one on disk). Archived and deleted sessions still link a group above, but aren't listed.
   const rows = new Map<string, Member>()
   for (const member of members) {
-    if (app.archived.has(member.file.id)) continue
+    if (app.archived.has(member.file.id) || app.deleted.has(member.file.id)) continue
     const key = app.currentOf.get(member.file.id) ?? member.file.id
     const shown = byId.get(key) ?? siblings(member.file.id)[0] ?? member.file
     const kept = rows.get(key)

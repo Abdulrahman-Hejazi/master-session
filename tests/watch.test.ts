@@ -672,6 +672,68 @@ test('archiving and renaming show within 30 s, and so does taking it back', asyn
   stop()
 })
 
+/** What the app leaves of a session it deletes: no record and no transcript, but an empty mark for each of its ids. */
+function deleteSession(at: Host, appId: string, conversation: string) {
+  for (const path of [`${at.records}/${appId}.json`, `${at.transcripts}/${conversation}.jsonl`]) at.disk.files.delete(path)
+  for (const id of [appId.replace('local_', ''), conversation]) at.disk.put(`${at.records}/deleted_${id}`, '1798317511446')
+}
+
+test('a deleted session goes within 30 s, though its status file stays', async (_, on) => {
+  const { $, at } = host(on)
+  masterWithSub(at)
+  at.list(MASTER, [OWN], 'platform')
+  at.list(PEER, ['web'], 'web-app')
+  const { groups, stop } = await watch($, at)
+  deleteSession(at, PEER, 'web')
+  await at.clock.advance(30_000)
+  expect(groups.map(titles)).toEqual([[]])
+  expect(titles(await everyGroup($, at))).toEqual([])
+  stop()
+})
+
+test('a deleted master leaves the middle', async (_, on) => {
+  const { $, at } = host(on)
+  at.publish({ id: OWN, appId: APP, title: 'billing-api' })
+  at.publish({ id: 'master', appId: MASTER, role: 'master', title: 'platform' })
+  expect((await everyGroup($, at)).center?.title).toBe('platform')
+  deleteSession(at, MASTER, 'master')
+  const group = await everyGroup($, at)
+
+  expect(group.center).toBe(null)
+  expect(titles(group)).toEqual(['billing-api'])
+})
+
+test('one mark is enough, and only for the session it names', async (_, on) => {
+  const { $, at } = host(on)
+  const OTHER = 'local_00000000-0000-4000-8000-00000000000d'
+  masterWithSub(at)
+  at.publish({ id: 'docs', appId: OTHER, title: 'docs-site' })
+  const byApp = `${at.records}/deleted_${PEER.replace('local_', '')}`
+  at.disk.put(byApp, '1798317511446')
+  expect(titles(await everyGroup($, at))).toEqual(['docs-site'])
+  at.disk.remove(byApp)
+  // A status file from before its app id was known has only the conversation's.
+  at.disk.put(`${at.records}/deleted_docs`, '1798317511446')
+  expect(titles(await everyGroup($, at))).toEqual(['web-app'])
+})
+
+test('a session the app lists again shows, whatever mark is left', async (_, on) => {
+  const { $, at } = host(on)
+  masterWithSub(at)
+  deleteSession(at, PEER, 'web')
+  at.list(PEER, ['web'], 'web-app')
+  expect(titles(await everyGroup($, at))).toEqual(['web-app'])
+})
+
+test('a transcript the app left of a deleted session does not show it', async (_, on) => {
+  const { $, at } = host(on)
+  at.publish({ id: OWN, appId: MASTER, role: 'master', title: 'platform' })
+  at.transcript('web', BRIEF)
+  expect((await everyGroup($, at)).others).toHaveLength(1)
+  at.disk.put(`${at.records}/deleted_web`, '1798317511446')
+  expect((await everyGroup($, at)).others).toEqual([])
+})
+
 test('sub-sessions quiet for over a day are left out, and the master is not', async (_, on) => {
   const { $, at } = host(on)
   const now = at.clock.now()

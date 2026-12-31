@@ -200,5 +200,5 @@ that also works from the mobile app (it shows no panes), or `/subs <name>` for o
   for one (section 5).
 - The pane is for the user, not evidence that work is done: section 6 still applies.
 - The sessions this master started appear. An existing session you route to normally doesn't.
-  Archived sessions, and sub-sessions quiet for more than 24 hours, drop off; at most 12 show
-  around the master.
+  Archived and deleted sessions, and sub-sessions quiet for more than 24 hours, drop off; at most
+  12 show around the master.

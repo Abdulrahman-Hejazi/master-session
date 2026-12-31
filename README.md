@@ -157,7 +157,8 @@ needs you: that is said first.
 
 In a sub-session the same diagram shows, with that session marked "this session". A sub-session
 that started sessions of its own is in the middle of its own diagram, with its master around it,
-marked "Master". While no master is found, or when it is archived, the middle says `No master`.
+marked "Master". While no master is found, or when it is archived or deleted,
+the middle says `No master`.
 
 **The details.** Click any session, the master included:
 
@@ -180,8 +181,8 @@ sessions, linked by those notes folders or by the titles it started sessions wit
 session is one node, however often it was cleared: a `/clear` starts a new conversation, and the
 pane shows the current one (a cleared master also stays registered).
 
-- Archived sessions don't show, the master included. Archiving, unarchiving or renaming a session
-  shows within 30 seconds.
+- Archived and deleted sessions don't show, the master included. Archiving, unarchiving, deleting
+  or renaming a session shows within 30 seconds.
 - Sub-sessions quiet for more than 24 hours drop off. The session you are in and its master stay,
   and so does an open session that needs your OK or has a question.
 - At most 12 sessions show around the middle, the most recently active ones.
@@ -423,7 +424,7 @@ resume.
 - the desktop app's session records and its archive list, in
   `%LOCALAPPDATA%\Claude-Data\…\claude-code-sessions` on Windows or
   `~/Library/Application Support/Claude` on macOS, to group a session's conversations, name them
-  and skip archived ones
+  and skip archived and deleted ones
 - the status files described below, and the plugin's own settings
 - the registry file, `~/.claude/master-sessions.txt`, and master agent's list,
   `~/.claude/master-agents.txt`
@@ -482,8 +483,8 @@ resume.
   - It is written when something in it changes, at most once a second, and once a minute while the
     session works, needs your OK or has a question. With the pane off nothing is written.
   - It is removed when its session leaves the group, for example when you resume another
-    conversation in it. Closing or archiving a session, or `/subs off`, leaves the file. Each
-    session that starts deletes the ones untouched for 24 hours: only files in that folder that
+    conversation in it. Closing, archiving or deleting a session, or `/subs off`, leaves the file.
+    Each session that starts deletes the ones untouched for 24 hours: only files in that folder that
     have this plugin's format and are named after the session in them. Anything else there stays.
 - **Two settings**, Motion and the pane on or off, with the time the pane was last turned on, in
   the storage Claude Code keeps for the plugin. All sessions on the computer share them.

@@ -1,6 +1,6 @@
 {
   "name": "master-session",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Two modes for a master that plans and keeps off the code: master session hands work to sub-sessions, one per service, and master agent hands it to specialized agents in one session. With a guard, a live diagram and /subs.",
   "author": { "name": "Abdulrahman Hejazi" },
   "license": "MIT",
